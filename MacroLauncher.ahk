@@ -31,7 +31,7 @@ cOvBg      := "0B1220"
 cOvBorder  := "1C2A40"
 cOvBlue    := "1E88D4"
 cOvText    := "E6EDF7"
-cOvMuted   := "7F93AD"
+cOvMuted   := "9AA9C0"
 cGray      := "5B6B80"
 
 cBg        := cOvBg
@@ -44,13 +44,16 @@ cAccentHov := "3AA0EA"
 cOnAcc     := "FFFFFF"
 cBtn       := "14213A"
 cBtnHover  := "1F3257"
+storedOpacity := Integer(IniRead(iniFile, "Theme", "mainOpacity", "100"))
+mainOpacity := storedOpacity >= 95 && storedOpacity <= 100 ? storedOpacity : 100
+if mainOpacity != storedOpacity
+    SafeWrite(mainOpacity, "Theme", "mainOpacity")
+mainAlpha := Round(255 * mainOpacity / 100)
 
 cRow       := "0B1220"
 cRowHover  := "111C32"
 cDotOff    := "2A3A52"
 cNameOff   := "9AA9C0"
-cPillOff   := "1A2740"
-cPillOffHov := "263B5E"
 
 ; State
 running    := Map()   ; macro file name -> process ID
@@ -67,13 +70,19 @@ curGrp     := 0
 lastTick   := 0
 g := ""
 hdrCount := ""
+bodyBg := ""
+bodyBgBmp := 0
+bodyBgH := 0
+mainBitmaps := Map()
+windowIcons := Map()
 mf := {a: 255, t: 255, active: false, closing: false}
 
 ; Overlay state
 ov := "", ovPool := [], ovShown := []
-ovTitle := "", ovCount := "", ovLine := "", ovHint := "", ovGrip := "", ovDone := ""
+ovLine := "", ovGrip := "", ovDone := ""
+ovBgCtl := "", ovBgBmp := 0
 ovW := 0, ovH := 0
-ovBaseW := 270
+ovBaseW := 320
 ovAlpha := 235
 editMode := false
 resizing := false
@@ -91,20 +100,33 @@ toastActive := false
 
 page := "macros"
 macroPage := 1
-tabBar := "", updStatus := ""
+tabBar := "", updStatus := "", updWhat := "", updateVersion := "unknown"
 UPDATE_OWNER := "Taxeess", UPDATE_REPO := "MacroLauncher", UPDATE_BRANCH := "main"
 logs := [], started := Map()
-actCtl := "", updTab := "", updWhat := ""
+actCtl := "", updTab := ""
+noMacros := false
+opacityDragging := false
 latestSha := "", latestMsg := "", chk := ""
 panicKey := IniRead(iniFile, "Panic", "key", "^!End")
 ApplyAccent(IniRead(iniFile, "Theme", "accent", "1E88D4"))
 
 ahkExe := A_IsCompiled ? A_ProgramFiles "\AutoHotkey\v2\AutoHotkey64.exe" : A_AhkPath
 
+toasts := [], banner := ""
+motion := IniRead(iniFile, "Theme", "motion", "1") = "1"
+motionTime := 0
+motionLast := A_TickCount
+SetTimer BannerTick, 33
+DllCall("LoadLibrary", "str", "gdiplus")
+si := Buffer(24, 0), NumPut("uint", 1, si), gdipToken := 0
+DllCall("gdiplus\GdiplusStartup", "ptr*", &gdipToken, "ptr", si, "ptr", 0)
 LoadSettings()
 LoadBinds()
 RegisterBinds()
 OnMessage(0x201, OnLBtnDown)
+OnMessage(0x200, OnOpacityMouseMove)
+OnMessage(0x202, OnOpacityMouseUp)
+OnMessage(0x2B, MainDrawItem)
 OnMessage(0x232, OnExitSizeMove)
 OnExit(ShutDown)
 SetPanic(panicKey)
@@ -161,6 +183,7 @@ SetBorder(hwnd, hex) {
 }
 
 DwmStyle(hwnd) {
+    NoAnim(hwnd)
     DllCall("dwmapi\DwmSetWindowAttribute", "ptr", hwnd, "int", 20, "int*", 1, "int", 4)
     DllCall("dwmapi\DwmSetWindowAttribute", "ptr", hwnd, "int", 33, "int*", 2, "int", 4)
     SetDwmColor(hwnd, 34, cOvBorder)
@@ -169,12 +192,14 @@ DwmStyle(hwnd) {
 }
 
 RoundWindow(hwnd, borderHex) {
+    NoAnim(hwnd)
     DllCall("dwmapi\DwmSetWindowAttribute", "ptr", hwnd, "int", 33, "int*", 2, "int", 4)
     SetBorder(hwnd, borderHex)
 }
 
 RoundCtl(ctl, r) {
-    ctl.GetPos(, , &w, &h)
+    WinGetPos(, , &w, &h, ctl.Hwnd)
+    r := Round(r * dpi)
     rgn := DllCall("CreateRoundRectRgn", "int", 0, "int", 0, "int", w + 1, "int", h + 1, "int", r, "int", r, "ptr")
     DllCall("SetWindowRgn", "ptr", ctl.Hwnd, "ptr", rgn, "int", true)
 }
@@ -299,7 +324,7 @@ ListMacros() {
 
 DisplayName(name) {
     v := IniRead(iniFile, "Names", name, "")
-    return v != "" ? v : name
+    return v != "" ? v : RegExReplace(name, "i)\.(ahk|exe)$")
 }
 
 ; ===============================================================
@@ -307,19 +332,32 @@ DisplayName(name) {
 ; ===============================================================
 
 Build(fadeIn := false) {
-    global actCtl, updTab, updWhat, g, rows, hoverMap, curGrp, ctlName, btns, hdrCount, tabBar, updStatus, macroPage
+    global banner, bodyBg, bodyBgBmp, bodyBgH, actCtl, updTab, updWhat, updateVersion, noMacros, g, rows, hoverMap, curGrp, ctlName, btns, hdrCount, tabBar, updStatus, macroPage, mainAlpha, opacityDragging
+    if opacityDragging
+        DllCall("ReleaseCapture")
+    opacityDragging := false
     old := g
     pos := ""
     if old && WinGetMinMax("ahk_id " old.Hwnd) != -1 {
         old.GetPos(&px, &py)
         pos := "x" px " y" py
     }
+    if banner
+        ReleaseOwnerBitmap(banner.Hwnd)
+    if bodyBgBmp {
+        ReleaseOwnerBitmap(bodyBg.Hwnd)
+        bodyBgBmp := 0
+    }
+    for n, r in rows {
+        ReleaseOwnerBitmap(r.ctl.Hwnd)
+    }
     rows := Map(), hoverMap := Map(), ctlName := Map()
     btns := [], curGrp := 0, updStatus := ""
     actCtl := "", updWhat := ""
 
     files := ListMacros()
-    SW := 124, W := 412, rowH := 46, headH := 54
+    noMacros := files.Length = 0
+    SW := 124, W := 412, rowH := 52, headH := 54
     ; fit the list on screen: split long lists into pages
     per := Max(5, (Round(A_ScreenHeight / dpi) - 320) // (rowH + 1))
     total := Max(1, Ceil(files.Length / per))
@@ -334,17 +372,14 @@ Build(fadeIn := false) {
     g.MarginX := 0
     g.MarginY := 0
     DwmStyle(g.Hwnd)
+    SetWindowIcon(g.Hwnd)
 
     ; header, sidebar, divider lines
-    g.SetFont("s13 bold c" cOvText, "Segoe UI")
-    tx0 := 20
-    if FileExist(IconFile()) {
-        g.Add("Picture", "x16 y13 w28 h28", IconFile())
-        tx0 := 54
-    }
-    g.Add("Text", "x" tx0 " y0 w250 h" headH " 0x200", "Macro Launcher")
-    g.SetFont("s10 bold c" cOvBlue)
-    hdrCount := g.Add("Text", "x" (SW + 292) " y0 w100 h" (headH - 2) " 0x200 Right", running.Count " active")
+    banner := g.Add("Text", "x0 y0 w" (SW + W) " h" (headH - 1) " +0xD")
+    bodyBgH := bodyH
+    bodyBg := g.Add("Text", "x0 y" headH " w" (SW + W) " h" bodyH " +0xD +0x100 +0x04000000")
+    hdrCount := ""
+    DrawBanner()
     g.Add("Text", "x0 y" (headH - 1) " w" (SW + W) " h1 Background" cOvBorder)
     g.Add("Text", "x" (SW - 1) " y" headH " w1 h" bodyH " Background" cOvBorder)
     g.SetFont("s10 norm c" cOvText)
@@ -367,60 +402,24 @@ Build(fadeIn := false) {
         SettingsPage(X, headH)
     else if page = "updates"
         UpdatesPage(X, headH)
-    else if files.Length = 0 {
-        g.SetFont("s10 norm c" cOvMuted)
-        g.Add("Text", "x" (X + 20) " y" (headH + 16) " w372 h40", "No macros yet. Click 'Open folder' and add your .ahk files.")
-    }
     if page != "macros"
         shown := []
 
     for idx, name in shown {
-        y := headH + (idx - 1) * (rowH + 1)
-        editable := (StrLower(SubStr(name, -4)) = ".ahk")
-
-        g.SetFont("s9 norm c" cDotOff, "Segoe UI Symbol")
-        dotC := g.Add("Text", "x" (X + 0) " y" y " w34 h" rowH " 0x200 Center Background" cRow, Chr(0x25CF))
-        g.SetFont("s11 norm c" cOvText, "Segoe UI")
-        nameC := g.Add("Text", "x" (X + 34) " y" y " w128 h" rowH " 0x200 Background" cRow, DisplayName(name))
-        g.SetFont("s9 norm c" cOvMuted, "Segoe UI")
-        timeC := g.Add("Text", "x" (X + 162) " y" y " w48 h" rowH " 0x200 Right Background" cRow, running.Has(name) ? Elapsed(name) : "")
-        g.SetFont("s11 norm c" cRow, "Segoe UI Symbol")
-        pen := g.Add("Text", "x" (X + 210) " y" y " w26 h" rowH " 0x200 Center Background" cRow, Chr(0x270E))
-        g.SetFont("s9 bold c" cRow, "Consolas")
-        code := g.Add("Text", "x" (X + 236) " y" y " w30 h" rowH " 0x200 Center Background" cRow, editable ? "</>" : "")
-        g.SetFont("s9 norm c" cRow, "Segoe UI")
-        keyC := g.Add("Text", "x" (X + 266) " y" y " w74 h" rowH " 0x200 Center Background" cRow, binds.Has(name) ? KeyDisplay(binds[name].key) : "+ key")
-        swC := g.Add("Text", "x" (X + 340) " y" y " w72 h" rowH " +0x4000000 Background" cRow, "")
-        g.SetFont("s9 bold c" cOvMuted, "Segoe UI")
-        pill := g.Add("Text", "x" (X + 350) " y" (y + 11) " w52 h24 0x200 Center Background" cPillOff, "OFF")
-        RoundCtl(pill, 24)
-        g.Add("Text", "x" X " y" (y + rowH) " w" W " h1 Background" cOvBorder)
-
+        y := headH + 6 + (idx - 1) * (rowH + 1)
+        c := g.Add("Text", "x" X " y" y " w" W " h" rowH " +0xD +0x100")
         isOn := running.Has(name)
-        r := {tm: timeC, dot: dotC, nm: nameC, pen: pen, code: code, key: keyC, sw: swC, pill: pill
-            , bgs: [timeC, dotC, nameC, pen, code, keyC, swC]
-            , editable: editable, bound: binds.Has(name)
-            , h: 0, hT: 0, o: isOn ? 1 : 0, oT: isOn ? 1 : 0, ptxt: "OFF"}
-        rows[name] := r
+        rows[name] := {ctl: c, editable: StrLower(SubStr(name, -4)) = ".ahk", bound: binds.Has(name)
+            , h: 0, hT: 0, o: isOn ? 1 : 0, oT: isOn ? 1 : 0, txt: ""}
         RenderRow(name)
-
-        grp := {enter: EnterRow.Bind(name), leave: LeaveRow.Bind(name)}
-        for c in [timeC, dotC, nameC, pen, code, keyC, swC, pill] {
-            hoverMap[c.Hwnd] := grp
-            ctlName[c.Hwnd] := name
-        }
-        for c in [timeC, dotC, nameC, swC, pill]
-            c.OnEvent("Click", Toggle.Bind(name))
-        pen.OnEvent("Click", Rename.Bind(name))
-        keyC.OnEvent("Click", BindDialog.Bind(name))
-        if editable
-            code.OnEvent("Click", OpenEditor.Bind(name))
+        hoverMap[c.Hwnd] := {enter: EnterRow.Bind(name), leave: LeaveRow.Bind(name)}
+        ctlName[c.Hwnd] := name
+        c.OnEvent("Click", RowClick.Bind(name))
+        c.OnEvent("DoubleClick", RowClick.Bind(name))
     }
 
     if page = "macros" {
         yb := headH + bodyH - 90
-        g.SetFont("s9 norm c" cOvMuted, "Segoe UI")
-        g.Add("Text", "x" (X + 20) " y" yb " w250 h28 0x200", "Click: toggle  -  Right-click: hotkey")
         g.SetFont("s10 norm c" cOvText)
         if total > 1 {
             AddBtn("<", X + 290, yb, PageStep.Bind(-1), 46)
@@ -433,17 +432,32 @@ Build(fadeIn := false) {
 
     g.OnEvent("ContextMenu", MainContext)
     g.OnEvent("Close", CloseMain)
+    DllCall("SetWindowPos", "ptr", bodyBg.Hwnd, "ptr", 1, "int", 0, "int", 0
+        , "int", 0, "int", 0, "uint", 0x13)
+    DrawMainBackdrop()
     if fadeIn
         WinSetTransparent(0, "ahk_id " g.Hwnd)
+    else
+        WinSetTransparent(mainAlpha, "ahk_id " g.Hwnd)
     g.Show(pos " w" (SW + W) " h" (headH + bodyH))
+    SetWindowIcon(g.Hwnd)
+    WinRedraw(g.Hwnd)
     if old
         old.Destroy()
     if fadeIn {
         mf.a := 0
-        mf.t := 255
+        mf.t := mainAlpha
         mf.active := true
     }
-    BuildOverlay()
+    static ovSig := ""
+    sig := cOvBlue
+    for n in ListMacros()
+        sig .= "|" n DisplayName(n) OvKeyText(n)
+    if sig != ovSig {
+        ovSig := sig
+        BuildOverlay()
+    } else
+        UpdateOverlay(true)
 }
 
 AddBtn(text, x, y, cb, wd := 120, bg0 := "", bg1 := "") {
@@ -477,28 +491,15 @@ PageStep(d, *) {
 }
 
 SettingsPage(X, top) {
-    g.SetFont("s11 bold c" cOvText, "Segoe UI")
-    g.Add("Text", "x" (X + 20) " y" (top + 14) " w300 h24", "Accent color")
-    g.SetFont("s12 bold c" cOnAcc)
-    for i, hex in ["1E88D4", "7C5CFC", "17A673", "E0567A", "D9822B"] {
-        sw := g.Add("Text", "x" (X + 20 + (i - 1) * 48) " y" (top + 46) " w36 h36 0x200 Center Background" hex, hex = cOvBlue ? Chr(0x2713) : "")
-        RoundCtl(sw, 36)
-        sw.OnEvent("Click", SetAccent.Bind(hex))
-    }
-    g.SetFont("s11 bold c" cOvText)
-    g.Add("Text", "x" (X + 20) " y" (top + 108) " w300 h24", "In-game overlay")
     g.SetFont("s10 norm c" cOvText)
-    bOv := AddBtn("Overlay: " (ovEnabled ? "ON" : "OFF"), X + 20, top + 142, (*) => 0)
-    bPop := AddBtn("Popups: " (popups ? "ON" : "OFF"), X + 148, top + 142, (*) => 0)
+    AddBtn("Overlay: " (ovEnabled ? "ON" : "OFF"), X + 20, top + 142, ToggleOverlay)
+    AddBtn("Popups: " (popups ? "ON" : "OFF"), X + 148, top + 142, TogglePopups)
     AddBtn("Move / resize", X + 276, top + 142, (*) => (editMode ? ExitEdit() : EnterEdit()))
-    g.SetFont("s11 bold c" cOvText)
-    g.Add("Text", "x" (X + 20) " y" (top + 200) " w360 h24", "Panic key (stops every macro)")
-    g.SetFont("s10 norm c000000")
-    hkC := g.Add("Hotkey", "x" (X + 20) " y" (top + 235) " w200", panicKey)
     g.SetFont("s10 norm c" cOvText)
-    AddBtn("Save key", X + 236, top + 230, (*) => SavePanic(hkC.Value))
-    bOv.OnEvent("Click", ToggleOverlay.Bind(bOv))
-    bPop.OnEvent("Click", TogglePopups.Bind(bPop))
+    AddBtn(panicKey = "" ? "Click to set" : KeyDisplay(panicKey), X + 20, top + 232, CapturePanic, 236, cCard, cCardHover)
+    AddBtn("Clear", X + 276, top + 232, (*) => (SavePanic(""), Build()))
+    g.SetFont("s10 norm c" cOvText)
+    AddBtn("Background motion: " (motion ? "ON" : "OFF"), X + 20, top + 282, ToggleMotion, 360)
 }
 
 ApplyAccent(hex) {
@@ -507,7 +508,7 @@ ApplyAccent(hex) {
         hex := "1E88D4"
     cOvBlue := hex, cAccent := hex
     if FileExist(IconFile())
-        TraySetIcon(IconFile(), , true)
+        TraySetIcon(IconFile(), 1, true)
     cAccentHov := Lerp(hex, "FFFFFF", 0.2)
 }
 
@@ -529,20 +530,21 @@ LocalVersion() {
 }
 
 UpdatesPage(X, top) {
-    global updStatus
+    global updStatus, updWhat, updateVersion, btns
     ver := LocalVersion()
-    g.SetFont("s11 bold c" cOvText, "Segoe UI")
-    g.Add("Text", "x" (X + 20) " y" (top + 14) " w360 h24", "Updates")
-    g.SetFont("s10 norm c" cOvMuted)
-    g.Add("Text", "x" (X + 20) " y" (top + 44) " w360 h22", "Installed version: " (ver = "" ? "unknown" : SubStr(ver, 1, 7)))
-    updStatus := g.Add("Text", "x" (X + 20) " y" (top + 74) " w370 h60", "Gets the latest version from GitHub. Your hotkeys and settings are kept.")
-    updWhat := g.Add("Text", "x" (X + 20) " y" (top + 200) " w370 h80", WhatsNew())
+    updateVersion := ver = "" ? "unknown" : SubStr(ver, 1, 7)
+    updStatus := "Gets the latest version from GitHub. Your hotkeys and settings are kept."
+    updWhat := WhatsNew()
     g.SetFont("s10 norm c" cOvText)
     AddBtn("Update", X + 20, top + 146, DoUpdate, 140, cAccent, cAccentHov)
+    RoundCtl(btns[btns.Length].ctl, 20)
 }
 
 SetStatus(msg) {
-    try updStatus.Text := msg
+    global updStatus, page, bodyBg
+    updStatus := msg
+    if page = "updates" && bodyBg
+        DrawMainBackdrop()
 }
 
 DoUpdate(*) {
@@ -595,11 +597,12 @@ DoUpdate(*) {
 }
 
 CloseMain(*) {
+    global mainAlpha
     if mf.closing
         return 1
     mf.closing := true
-    try WinSetTransparent(255, "ahk_id " g.Hwnd)
-    mf.a := 255
+    try WinSetTransparent(mainAlpha, "ahk_id " g.Hwnd)
+    mf.a := mainAlpha
     mf.t := 0
     mf.active := true
     return 1
@@ -633,35 +636,114 @@ RenderRow(name) {
     if !rows.Has(name)
         return
     r := rows[name]
-    try {
-        eh := Ease(r.h)
-        eo := Ease(r.o)
-        bg := Lerp(cRow, cRowHover, eh)
-        for c in r.bgs
-            c.Opt("+Background" bg)
-        r.dot.SetFont("c" Lerp(cDotOff, cOvBlue, eo))
-        r.nm.SetFont("c" Lerp(cNameOff, cOvText, eo))
-        r.pen.SetFont("c" Lerp(bg, cOvBlue, eh))
-        if r.editable
-            r.code.SetFont("c" Lerp(bg, cOvBlue, eh))
-        if r.bound
-            r.key.SetFont("c" Lerp(cOvMuted, cOvText, eh))
-        else
-            r.key.SetFont("c" Lerp(bg, cOvMuted, eh))
+    pw := Round(412 * dpi), ph := Round(52 * dpi), bm := 0, gr := 0, hb := 0
+    DllCall("gdiplus\GdipCreateBitmapFromScan0", "int", pw, "int", ph, "int", 0, "int", 0x26200A, "ptr", 0, "ptr*", &bm)
+    DllCall("gdiplus\GdipGetImageGraphicsContext", "ptr", bm, "ptr*", &gr)
+    DllCall("gdiplus\GdipSetSmoothingMode", "ptr", gr, "int", 4)
+    DllCall("gdiplus\GdipSetTextRenderingHint", "ptr", gr, "int", 5)
+    DllCall("gdiplus\GdipGraphicsClear", "ptr", gr, "uint", Argb(cOvBg))
+    DllCall("gdiplus\GdipScaleWorldTransform", "ptr", gr, "float", dpi, "float", dpi, "int", 0)
+    eh := Ease(r.h), eo := Ease(r.o), top := 4 - eh
+    ; soft shadow, border, card
+    Loop 3
+        RR(gr, 0x22000000, 12 - A_Index, top + A_Index, 388 + 2 * A_Index, 42 + A_Index, 12 + A_Index)
+    RR(gr, Argb(Lerp(cOvBorder, cOvBlue, Max(eh * 0.7, eo * 0.55))), 12, top, 388, 43, 12)
+    card := Lerp("111B2E", "182844", eh)
+    RR(gr, Argb(card), 13, top + 1, 386, 41, 11)
+    RR(gr, Argb(Lerp(cDotOff, cOvBlue, eo)), 24, top + 18, 7, 7, 3.5)
+    Txt(gr, DisplayName(name), Argb(Lerp(cNameOff, cOvText, eo)), 40, top, 132, 43, 14)
+    if running.Has(name)
+        Txt(gr, Elapsed(name), Argb(cOvMuted), 172, top, 46, 43, 11, 2)
+    Txt(gr, Chr(0x270E), Argb(Lerp(card, cOvBlue, eh)), 220, top, 24, 43, 15, 1)
+    if r.editable
+        Txt(gr, "</>", Argb(Lerp(card, cOvBlue, eh)), 244, top, 28, 43, 11, 1)
+    pillEdge := r.bound ? 0.24 + eh * 0.12 : 0.08 + eh * 0.16
+    pillFill := r.bound ? 0.14 + eh * 0.10 : 0.04 + eh * 0.12
+    RR(gr, Argb(Lerp(card, cOvBlue, pillEdge)), 276, top + 10, 60, 23, 7)
+    RR(gr, Argb(Lerp(card, cOvBlue, pillFill)), 277, top + 11, 58, 21, 6)
+    Txt(gr, r.bound ? KeyDisplay(binds[name].key) : "+ key", Argb(r.bound ? cOvText : cOvMuted), 276, top + 10, 60, 23, 11, 1)
+    ; switch
+    RR(gr, Argb(Lerp("2A3A52", cOvBlue, eo)), 346, top + 11, 42, 22, 11)
+    RR(gr, 0x40000000, 349 + 20 * eo, top + 15, 16, 16, 8)
+    RR(gr, 0xFFFFFFFF, 349 + 20 * eo, top + 14, 16, 16, 8)
+    DllCall("gdiplus\GdipCreateHBITMAPFromBitmap", "ptr", bm, "ptr*", &hb, "uint", Argb(cOvBg))
+    DllCall("gdiplus\GdipDeleteGraphics", "ptr", gr)
+    DllCall("gdiplus\GdipDisposeImage", "ptr", bm)
+    SetOwnerBitmap(r.ctl.Hwnd, hb)
+}
 
-        pb := Lerp(cPillOff, cOvBlue, eo)
-        ph := Lerp(cPillOffHov, cAccentHov, eo)
-        r.pill.Opt("+Background" Lerp(pb, ph, eh))
-        r.pill.SetFont("c" Lerp(cOvMuted, cOnAcc, eo))
-        txt := (eo >= 0.5) ? "ON" : "OFF"
-        if txt != r.ptxt {
-            r.ptxt := txt
-            r.pill.Text := txt
-        }
-        for c in r.bgs
-            c.Redraw()
-        r.pill.Redraw()
-    }
+Argb(hex) {
+    return Integer("0xFF" hex)
+}
+
+RR(gr, col, x, y, w, h, rad) {
+    path := 0, br := 0, d := rad * 2
+    DllCall("gdiplus\GdipCreatePath", "int", 0, "ptr*", &path)
+    for a in [[x, y, 180], [x + w - d, y, 270], [x + w - d, y + h - d, 0], [x, y + h - d, 90]]
+        DllCall("gdiplus\GdipAddPathArc", "ptr", path, "float", a[1], "float", a[2], "float", d, "float", d, "float", a[3], "float", 90)
+    DllCall("gdiplus\GdipClosePathFigure", "ptr", path)
+    DllCall("gdiplus\GdipCreateSolidFill", "uint", col, "ptr*", &br)
+    DllCall("gdiplus\GdipFillPath", "ptr", gr, "ptr", br, "ptr", path)
+    DllCall("gdiplus\GdipDeleteBrush", "ptr", br)
+    DllCall("gdiplus\GdipDeletePath", "ptr", path)
+}
+
+FillEllipse(gr, col, x, y, w, h) {
+    br := 0
+    DllCall("gdiplus\GdipCreateSolidFill", "uint", col, "ptr*", &br)
+    DllCall("gdiplus\GdipFillEllipse", "ptr", gr, "ptr", br
+        , "float", x, "float", y, "float", w, "float", h)
+    DllCall("gdiplus\GdipDeleteBrush", "ptr", br)
+}
+
+SectionPanel(gr, x, y, w, h) {
+    RR(gr, 0x182A3D59, x - 3, y - 3, w + 6, h + 6, 15)
+    RR(gr, 0x702A3D59, x, y, w, h, 12)
+    RR(gr, 0x7814213A, x + 1, y + 1, w - 2, h - 2, 11)
+}
+
+DrawCheck(gr, x, y) {
+    pen := 0
+    points := Buffer(24, 0)
+    NumPut("float", x - 5, "float", y, "float", x - 1, "float", y + 4
+        , "float", x + 6, "float", y - 5, points)
+    DllCall("gdiplus\GdipCreatePen1", "uint", Argb("FFFFFF"), "float", 2.2
+        , "int", 2, "ptr*", &pen)
+    DllCall("gdiplus\GdipSetPenLineJoin", "ptr", pen, "int", 2)
+    DllCall("gdiplus\GdipDrawLines", "ptr", gr, "ptr", pen, "ptr", points, "int", 3)
+    DllCall("gdiplus\GdipDeletePen", "ptr", pen)
+}
+
+Txt(gr, text, col, x, y, w, h, size, align := 0, fontStyle := 0, wrap := false) {
+    fam := 0, font := 0, fmt := 0, br := 0
+    DllCall("gdiplus\GdipCreateFontFamilyFromName", "wstr", "Segoe UI", "ptr", 0, "ptr*", &fam)
+    DllCall("gdiplus\GdipCreateFont", "ptr", fam, "float", size, "int", fontStyle, "int", 2, "ptr*", &font)
+    DllCall("gdiplus\GdipCreateStringFormat", "int", wrap ? 0 : 0x1000, "int", 0, "ptr*", &fmt)
+    DllCall("gdiplus\GdipSetStringFormatAlign", "ptr", fmt, "int", align)
+    DllCall("gdiplus\GdipSetStringFormatLineAlign", "ptr", fmt, "int", 1)
+    DllCall("gdiplus\GdipSetStringFormatTrimming", "ptr", fmt, "int", 3)
+    DllCall("gdiplus\GdipCreateSolidFill", "uint", col, "ptr*", &br)
+    rc := Buffer(16)
+    NumPut("float", x, "float", y, "float", w, "float", h, rc)
+    DllCall("gdiplus\GdipDrawString", "ptr", gr, "wstr", text, "int", -1, "ptr", font, "ptr", rc, "ptr", fmt, "ptr", br)
+    DllCall("gdiplus\GdipDeleteBrush", "ptr", br)
+    DllCall("gdiplus\GdipDeleteStringFormat", "ptr", fmt)
+    DllCall("gdiplus\GdipDeleteFont", "ptr", font)
+    DllCall("gdiplus\GdipDeleteFontFamily", "ptr", fam)
+}
+
+RowClick(name, ctl, *) {
+    MouseGetPos(&mx)
+    WinGetPos(&cx, , , , ctl.Hwnd)
+    x := (mx - cx) / dpi
+    if x >= 220 && x < 244
+        Rename(name)
+    else if x >= 244 && x < 272 && rows[name].editable
+        OpenEditor(name)
+    else if x >= 272 && x < 340
+        BindDialog(name)
+    else
+        Toggle(name)
 }
 
 ApplyRow(name) {
@@ -770,7 +852,7 @@ Tick() {
     if mf.active {
         step := dt / 220 * 255
         mf.a := (mf.a < mf.t) ? Min(mf.t, mf.a + step) : Max(mf.t, mf.a - step)
-        try WinSetTransparent(Round(mf.a), "ahk_id " g.Hwnd)
+        try         WinSetTransparent(Round(mf.a), "ahk_id " g.Hwnd)
         if (mf.a = mf.t) {
             mf.active := false
             if mf.closing {
@@ -781,14 +863,7 @@ Tick() {
         }
     }
 
-    if toastActive {
-        frac := (toastEnd - now) / toastDur
-        if (frac <= 0) {
-            HideToast()
-        } else {
-            try tProg.Move(, , Max(1, Round(tw * frac)))
-        }
-    }
+    ToastTick(now, dt)
 }
 
 ; ===============================================================
@@ -825,62 +900,56 @@ SetFade(item, target, instant := false) {
 ; ===============================================================
 
 BuildToast() {
-    global tg, tBar, tProg, tTitle, tSub, tx, ty, tw, th
-    global toastActive
-    if tg {
-        toastActive := false
-        tg.Destroy()
-    }
-    tw := Round(300 * dpi)
-    th := Round(62 * dpi)
-    tx := A_ScreenWidth - tw - Round(24 * dpi)
-    ty := Round(24 * dpi)
-    barW := Round(5 * dpi)
-    progH := Max(2, Round(3 * dpi))
-    textX := Round(18 * dpi)
-    textW := tw - Round(30 * dpi)
-    titleY := Round(8 * dpi)
-    titleH := Round(26 * dpi)
-    subY := Round(34 * dpi)
-    subH := Round(20 * dpi)
-
-    tg := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000000 +E0x80000 +E0x20")
-    tg.BackColor := cOvBg
-    tg.MarginX := 0
-    tg.MarginY := 0
-    tBar := tg.Add("Text", "x0 y0 w" barW " h" (th - progH) " Background" cOvBlue, "")
-    tg.SetFont("s11 bold c" cOvText, "Segoe UI")
-    tTitle := tg.Add("Text", "x" textX " y" titleY " w" textW " h" titleH " 0x200", "")
-    tg.SetFont("s9 norm c" cOvMuted, "Segoe UI")
-    tSub := tg.Add("Text", "x" textX " y" subY " w" textW " h" subH " 0x200", "")
-    tProg := tg.Add("Text", "x0 y" (th - progH) " w" tw " h" progH " Background" cOvBlue, "")
-    RoundWindow(tg.Hwnd, cOvBlue)
-    fadeItems["toast"] := {gui: tg, alpha: 0, target: 0, shown: false, show: ShowToastWin
-        , off: 0, offT: 0, startOff: Round(34 * dpi), baseX: tx}
-}
-
-ShowToastWin() {
-    tg.Show("NoActivate x" (tx + Round(fadeItems["toast"].off)) " y" ty " w" tw " h" th)
+    global toasts
+    for t in toasts
+        try t.gui.Destroy()
+    toasts := []
 }
 
 ShowToast(title, sub, accent) {
-    global toastEnd, toastActive
-    tTitle.Text := title
-    tSub.Text := sub
-    tBar.Opt("+Background" accent)
-    tProg.Opt("+Background" accent)
-    tProg.Move(, , tw)
-    tBar.Redraw()
-    tProg.Redraw()
-    toastEnd := A_TickCount + toastDur
-    toastActive := true
-    SetFade(fadeItems["toast"], toastAlpha)
+    w := Round(300 * dpi), h := Round(64 * dpi)
+    t := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000000 +E0x80000 +E0x20")
+    t.BackColor := "111B2E"
+    t.MarginX := 0, t.MarginY := 0
+    t.SetFont("s13 bold cFFFFFF", "Segoe UI Symbol")
+    icon := t.Add("Text", "x" Round(12 * dpi) " y" Round(12 * dpi) " w" Round(38 * dpi) " h" Round(38 * dpi) " 0x200 Center Background" accent, Chr(accent = cGray ? 0x25A0 : 0x2713))
+    t.SetFont("s11 bold c" cOvText, "Segoe UI")
+    t.Add("Text", "x" Round(62 * dpi) " y" Round(8 * dpi) " w" Round(228 * dpi) " h" Round(26 * dpi) " 0x200", title)
+    t.SetFont("s9 norm c" cOvMuted)
+    t.Add("Text", "x" Round(62 * dpi) " y" Round(33 * dpi) " w" Round(228 * dpi) " h" Round(20 * dpi) " 0x200", sub)
+    bar := t.Add("Text", "x0 y" (h - Round(3 * dpi)) " w" w " h" Round(3 * dpi) " Background" accent)
+    RoundCtl(icon, 14)
+    RoundWindow(t.Hwnd, cOvBorder)
+    style := DllCall("GetClassLongPtr", "ptr", t.Hwnd, "int", -26, "ptr")
+    DllCall("SetClassLongPtr", "ptr", t.Hwnd, "int", -26, "ptr", style | 0x20000)
+    y := Round(24 * dpi) + toasts.Length * (h + Round(10 * dpi))
+    WinSetTransparent(0, t.Hwnd)
+    t.Show("NoActivate x" A_ScreenWidth " y" y " w" w " h" h)
+    toasts.Push({gui: t, bar: bar, w: w, h: h, y: y, born: A_TickCount, p: 0})
+    if toasts.Length > 5
+        toasts.RemoveAt(1).gui.Destroy()
 }
 
-HideToast() {
-    global toastActive
-    toastActive := false
-    SetFade(fadeItems["toast"], 0)
+ToastTick(now, dt) {
+    i := 1
+    while i <= toasts.Length {
+        t := toasts[i]
+        age := now - t.born
+        t.p := StepVal(t.p, age < 2600 ? 1 : 0, dt, 260)
+        if age >= 2600 && t.p = 0 {
+            t.gui.Destroy()
+            toasts.RemoveAt(i)
+            continue
+        }
+        e := Ease(t.p)
+        t.y += (Round(24 * dpi) + (i - 1) * (t.h + Round(10 * dpi)) - t.y) * Min(1, dt / 80)
+        try {
+            t.gui.Move(A_ScreenWidth - Round((t.w + 24 * dpi) * e), Round(t.y))
+            WinSetTransparent(Round(245 * e), t.gui.Hwnd)
+            t.bar.Move(, , Max(1, Round(t.w * (1 - Min(1, age / 2600)))))
+        }
+        i++
+    }
 }
 
 Notify(name, on) {
@@ -901,9 +970,16 @@ Notify(name, on) {
 ; ===============================================================
 
 BuildOverlay() {
-    global ov, ovPool, ovTitle, ovCount, ovLine, ovHint, ovGrip, ovDone
+    global ov, ovPool, ovLine, ovGrip, ovDone, ovBgCtl, ovBgBmp
     if ov {
         fadeItems.Delete("ov")
+        if ovBgBmp {
+            old := SendMessage(0x173, 0, 0, ovBgCtl.Hwnd)
+            if old
+                DllCall("DeleteObject", "ptr", old)
+            ovBgBmp := 0
+            ovBgCtl := ""
+        }
         ov.Destroy()
     }
     exs := editMode ? "" : " +E0x20"
@@ -913,8 +989,7 @@ BuildOverlay() {
     ov.MarginY := 0
     ov.SetFont("s11 c" cOvText, "Segoe UI")
 
-    ovTitle := ov.Add("Text", "x0 y0 w10 h10 0x200", "Active macros")
-    ovCount := ov.Add("Text", "x0 y0 w10 h10 0x200 Right", "0")
+    ovBgCtl := ov.Add("Text", "x0 y0 w10 h10 +0xE +0x04000000")
     ovLine  := ov.Add("Text", "x0 y0 w10 h1 Background" cOvBorder, "")
 
     ovPool := []
@@ -926,12 +1001,13 @@ BuildOverlay() {
         PoolAdd("", "Another macro", "Hold F7", true)
     }
 
-    ovHint := ov.Add("Text", "x0 y0 w10 h10", "Drag to move`nDrag the corner to resize")
     ovGrip := ov.Add("Text", "x0 y0 w10 h10 Background" cOvBlue, "")
     ovGrip.OnEvent("Click", (*) => 0)
     ovDone := ov.Add("Text", "x0 y0 w10 h10 0x200 Center Background" cOvBlue, "Done")
     ovDone.OnEvent("Click", (*) => ExitEdit())
 
+    DllCall("SetWindowPos", "ptr", ovBgCtl.Hwnd, "ptr", 1, "int", 0, "int", 0
+        , "int", 0, "int", 0, "uint", 0x13)
     RoundWindow(ov.Hwnd, editMode ? cOvBlue : cOvBorder)
     fadeItems["ov"] := {gui: ov, alpha: 0, target: 0, shown: false, show: ShowOv
         , off: 0, offT: 0, startOff: 0, baseX: 0}
@@ -939,12 +1015,7 @@ BuildOverlay() {
 }
 
 PoolAdd(name, disp, key, sample) {
-    ov.SetFont("s8 c" cOvBlue, "Segoe UI Symbol")
-    d := ov.Add("Text", "x0 y0 w8 h8 0x200 Center", Chr(0x25CF))
-    ov.SetFont("s11 c" cOvText, "Segoe UI")
-    n := ov.Add("Text", "x0 y0 w10 h10 0x200", disp)
-    k := ov.Add("Text", "x0 y0 w10 h10 0x200 Right", key)
-    ovPool.Push({name: name, dot: d, nm: n, key: k, sample: sample})
+    ovPool.Push({name: name, disp: disp, keyText: key, sample: sample})
 }
 
 ShowOv() {
@@ -952,16 +1023,12 @@ ShowOv() {
 }
 
 LayoutOverlay() {
-    global ovShown, ovW, ovH
+    global ovShown, ovW, ovH, ovLine, ovGrip, ovDone
     s := ovScale * dpi
     fs := Max(7, Round(11 * ovScale))
     W := Round(ovBaseW * ovScale * dpi)
-    headH := Round(34 * s)
-    rowH := Round(32 * s)
-    pad := Round(14 * s)
-    dotW := Round(16 * s)
-    keyW := Round(96 * s)
-    cntW := Round(34 * s)
+    headH := Round(50 * s)
+    rowH := Round(38 * s)
 
     realCount := 0
     for e in ovPool {
@@ -978,35 +1045,13 @@ LayoutOverlay() {
             ovShown.Push(e)
     }
 
-    ovTitle.SetFont("s" fs " bold c" cOvText, "Segoe UI")
-    ovTitle.Move(pad, 0, W - pad * 2 - cntW, headH)
-    ovCount.SetFont("s" fs " bold c" cOvBlue, "Segoe UI")
-    ovCount.Move(W - pad - cntW, 0, cntW, headH)
-    ovCount.Text := ovShown.Length
     ovLine.Move(0, headH - 1, W, 1)
-
-    for e in ovPool {
-        e.dot.Visible := false
-        e.nm.Visible := false
-        e.key.Visible := false
-    }
 
     y := headH
     for e in ovShown {
-        e.dot.SetFont("s" Max(6, fs - 3) " c" cOvBlue, "Segoe UI Symbol")
-        e.nm.SetFont("s" fs " norm c" cOvText, "Segoe UI")
-        e.key.SetFont("s" Max(7, fs - 1) " norm c" cOvMuted, "Segoe UI")
-        e.dot.Move(pad, y, dotW, rowH)
-        nx := pad + dotW + Round(4 * s)
-        e.nm.Move(nx, y, W - nx - keyW - pad, rowH)
-        e.key.Move(W - pad - keyW, y, keyW, rowH)
-        e.dot.Visible := true
-        e.nm.Visible := true
-        e.key.Visible := true
         y += rowH
     }
 
-    ovHint.Visible := editMode
     ovGrip.Visible := editMode
     ovDone.Visible := editMode
     if editMode {
@@ -1015,8 +1060,6 @@ LayoutOverlay() {
         dW := Round(58 * s)
         dH := Round(24 * s)
         dX := W - dW - gripS - Round(6 * s)
-        ovHint.SetFont("s" Max(7, fs - 2) " norm c" cOvMuted, "Segoe UI")
-        ovHint.Move(pad, y + Round(6 * s), dX - pad - Round(6 * s), barH - Round(8 * s))
         ovDone.SetFont("s" Max(7, fs - 1) " bold c" cOnAcc, "Segoe UI")
         ovDone.Move(dX, y + (barH - dH) // 2 - Round(3 * s), dW, dH)
         ovGrip.Move(W - gripS, y + barH - gripS, gripS, gripS)
@@ -1026,10 +1069,129 @@ LayoutOverlay() {
     ovW := W
     ovH := y
     try ov.Move(, , W, y)
+    UpdateOverlayBackdrop(W, y, headH, rowH, ovShown)
+}
+
+UpdateOverlayBackdrop(W, H, headH, rowH, shown) {
+    global ovBgCtl, ovBgBmp, ovScale, motionTime, running, editMode
+    bm := 0, gr := 0, hb := 0
+    s := headH / 50
+    t := motionTime * 1.9
+    fs := Max(7, Round(11 * ovScale))
+    uiScale := 4 / 3
+    pad := Round(14 * s)
+    dotW := Round(16 * s)
+    tmW := Round(44 * s)
+    keyColW := Round(88 * s)
+    try {
+        DllCall("gdiplus\GdipCreateBitmapFromScan0", "int", W, "int", H, "int", 0, "int", 0x26200A, "ptr", 0, "ptr*", &bm)
+        DllCall("gdiplus\GdipGetImageGraphicsContext", "ptr", bm, "ptr*", &gr)
+        DllCall("gdiplus\GdipSetSmoothingMode", "ptr", gr, "int", 4)
+        DllCall("gdiplus\GdipSetTextRenderingHint", "ptr", gr, "int", 5)
+        DllCall("gdiplus\GdipGraphicsClear", "ptr", gr, "uint", Argb(cOvBg))
+
+        accent := Integer("0x" cOvBlue)
+        for i, glow in [[W * 0.24, H * 0.34], [W * 0.78, H * 0.68], [W * 0.46, H * 0.92]] {
+            cx := glow[1] + 15 * Sin(t * 0.7 + i)
+            cy := glow[2] + 9 * Cos(t * 0.55 + i)
+            Loop 6 {
+                rad := (9 + A_Index * 9) * s
+                alpha := Round(12 + 4 * Sin(t * 0.8 + A_Index * 0.7 + i))
+                RR(gr, (alpha << 24) | accent, cx - rad, cy - rad, rad * 2, rad * 2, rad)
+            }
+        }
+
+        for i, star in [[0.08, 0.23], [0.17, 0.64], [0.29, 0.42], [0.41, 0.79]
+            , [0.53, 0.19], [0.64, 0.56], [0.76, 0.32], [0.88, 0.72], [0.96, 0.45]] {
+            phase := t * 0.8 + i * 1.4
+            x := W * star[1] + 5.5 * s * Sin(phase * 0.55)
+            y := H * star[2] + 4 * s * Cos(phase * 0.7)
+            haloAlpha := Round(64 + 16 * Sin(phase))
+            pointAlpha := Round(176 + 35 * Sin(phase))
+            RR(gr, (haloAlpha << 24) | accent, x - 4 * s, y - 4 * s, 8 * s, 8 * s, 4 * s)
+            RR(gr, (pointAlpha << 24) | 0xE9E3FF, x - 0.9 * s, y - 0.9 * s, 1.8 * s, 1.8 * s, 0.9 * s)
+        }
+
+        iconX := Round(16 * s), iconS := Round(30 * s), iconY := (headH - iconS) / 2
+        RR(gr, Argb(cOvBlue), iconX, iconY, iconS, iconS, Round(9 * s))
+        Txt(gr, "ML", 0xFFFFFFFF, iconX, iconY, iconS, iconS, 13 * s, 1)
+        activeCount := 0
+        for e in shown {
+            if !e.sample && running.Has(e.name)
+                activeCount += 1
+        }
+        titleX := Round(56 * s)
+        countW := Round(68 * s)
+        Txt(gr, "Active macros", Argb(cOvText), titleX, 0
+            , W - titleX - pad - countW, headH, (fs + 1) * uiScale, 0, 1)
+        Txt(gr, activeCount " active", Argb(cOvBlue), W - pad - countW, 0
+            , countW, headH, Max(7, fs - 1) * uiScale, 2, 1)
+
+        y := headH
+        for i, e in shown {
+            x := Round(10 * s)
+            cardW := W - 2 * x
+            cardH := rowH - Round(8 * s)
+            radius := Min(cardH / 2, Round(10 * s))
+            RR(gr, 0xA81C2A40, x, y + Round(4 * s), cardW, cardH, radius)
+            RR(gr, 0x78111B2E, x + 1, y + Round(5 * s), cardW - 2, cardH - 2, radius - 1)
+            active := !e.sample && running.Has(e.name)
+            dotSize := 3.5 * s
+            dotX := pad + dotW / 2
+            dotY := y + rowH / 2
+            RR(gr, Argb(active ? cOvBlue : cDotOff)
+                , dotX - dotSize, dotY - dotSize, dotSize * 2, dotSize * 2, dotSize)
+            nameX := pad + dotW + Round(4 * s)
+            nameW := W - nameX - keyColW - tmW - pad
+            Txt(gr, e.disp, Argb(active ? cOvText : cNameOff)
+                , nameX, y, nameW, rowH, fs * uiScale)
+            Txt(gr, active ? Elapsed(e.name) : "", Argb(cOvMuted)
+                , W - pad - keyColW - tmW, y, tmW, rowH, Max(7, fs - 2) * uiScale, 2)
+            keyX := W - pad - keyColW + Round(10 * s)
+            pillW := Round(78 * s)
+            keyH := Round(22 * s)
+            keyY := y + (rowH - keyH) // 2
+            pulse := (Sin(t * 2 + i) + 1) / 2
+            borderMix := active ? 0.32 + 0.16 * pulse : 0.22 + 0.06 * pulse
+            fillMix := active ? 0.18 + 0.10 * pulse : 0.12 + 0.04 * pulse
+            RR(gr, Argb(Lerp(cOvBorder, cOvBlue, borderMix))
+                , keyX, keyY, pillW, keyH, Round(7 * s))
+            RR(gr, Argb(Lerp("10192A", cOvBlue, fillMix))
+                , keyX + 1, keyY + 1, pillW - 2, keyH - 2, Round(6 * s))
+            Txt(gr, e.keyText, Argb(active ? cOvText : cOvMuted)
+                , keyX, keyY, pillW - Round(4 * s), keyH
+                , Max(7, Round(11 * ovScale) - 1) * uiScale, 2)
+            y += rowH
+        }
+        if editMode {
+            barH := H - y
+            gripS := Max(10, Round(14 * s))
+            dW := Round(58 * s)
+            dX := W - dW - gripS - Round(6 * s)
+            Txt(gr, "Drag to move`nDrag the corner to resize", Argb(cOvMuted)
+                , pad, y + Round(4 * s), dX - pad - Round(6 * s)
+                , barH - Round(8 * s), Max(7, fs - 2) * uiScale)
+        }
+
+        DllCall("gdiplus\GdipCreateHBITMAPFromBitmap", "ptr", bm, "ptr*", &hb, "uint", Argb(cOvBg))
+    }
+    DllCall("gdiplus\GdipDeleteGraphics", "ptr", gr)
+    DllCall("gdiplus\GdipDisposeImage", "ptr", bm)
+    if !hb
+        return
+    old := SendMessage(0x172, 0, hb, ovBgCtl.Hwnd)
+    if old
+        DllCall("DeleteObject", "ptr", old)
+    ovBgBmp := hb
+    if SendMessage(0x173, 0, 0, ovBgCtl.Hwnd) != hb {
+        DllCall("DeleteObject", "ptr", hb)
+        ovBgBmp := 0
+    }
+    ovBgCtl.Move(0, 0, W, H)
 }
 
 UpdateOverlay(instant := false) {
-    try hdrCount.Text := running.Count " active"
+    DrawBanner()
     if !ov
         return
     LayoutOverlay()
@@ -1056,12 +1218,41 @@ ExitEdit() {
 }
 
 OnLBtnDown(wParam, lParam, msg, hwnd) {
-    global resizing, ovScale
+    global resizing, ovScale, ov, ovGrip, ovDone, page, bodyBg, opacityDragging, g
+    if (page = "settings" && bodyBg && g
+        && (hwnd = g.Hwnd || DllCall("IsChild", "ptr", g.Hwnd, "ptr", hwnd))) {
+        x := lParam & 0xFFFF, y := (lParam >> 16) & 0xFFFF
+        if x >= 0x8000
+            x -= 0x10000
+        if y >= 0x8000
+            y -= 0x10000
+        point := Buffer(8, 0)
+        NumPut("int", x, "int", y, point)
+        if hwnd != bodyBg.Hwnd
+            DllCall("MapWindowPoints", "ptr", hwnd, "ptr", bodyBg.Hwnd, "ptr", point, "uint", 1)
+        x := Round(NumGet(point, 0, "int") / dpi)
+        y := Round(NumGet(point, 4, "int") / dpi)
+        if (y >= 46 && y <= 82) {
+            for i, hex in ["1E88D4", "7C5CFC", "17A673", "E0567A", "D9822B"] {
+                cx := 162 + (i - 1) * 48
+                if ((x - cx) ** 2 + (y - 64) ** 2 <= 18 ** 2) {
+                    SetAccent(hex)
+                    return 0
+                }
+            }
+        }
+        if (x >= 144 && x <= 404 && y >= 356 && y <= 384) {
+            opacityDragging := true
+            DllCall("SetCapture", "ptr", bodyBg.Hwnd)
+            SetMainOpacityAtX(x)
+            return 0
+        }
+    }
     if (!editMode || !ov || resizing)
         return
-    if (hwnd = ov.Hwnd) {
-        PostMessage(0xA1, 2, 0, , "ahk_id " hwnd)   ; drag the window
-    } else if (hwnd = ovGrip.Hwnd) {
+    if (hwnd = ovDone.Hwnd)
+        return
+    if (hwnd = ovGrip.Hwnd) {
         resizing := true
         ov.GetPos(&wx)
         while GetKeyState("LButton", "P") {
@@ -1075,7 +1266,33 @@ OnLBtnDown(wParam, lParam, msg, hwnd) {
         }
         resizing := false
         SaveSettings()
+    } else if (hwnd = ov.Hwnd || DllCall("GetAncestor", "ptr", hwnd, "uint", 2, "ptr") = ov.Hwnd) {
+        PostMessage(0xA1, 2, 0, , "ahk_id " ov.Hwnd)
     }
+}
+
+OnOpacityMouseMove(wParam, lParam, msg, hwnd) {
+    global opacityDragging, bodyBg
+    if (!opacityDragging || !bodyBg || hwnd != bodyBg.Hwnd)
+        return
+    x := lParam & 0xFFFF
+    if x >= 0x8000
+        x -= 0x10000
+    SetMainOpacityAtX(Round(x / dpi))
+}
+
+OnOpacityMouseUp(wParam, lParam, msg, hwnd) {
+    global opacityDragging, bodyBg
+    if (!opacityDragging || !bodyBg || hwnd != bodyBg.Hwnd)
+        return
+    x := lParam & 0xFFFF
+    if x >= 0x8000
+        x -= 0x10000
+    SetMainOpacityAtX(Round(x / dpi))
+    opacityDragging := false
+    DllCall("ReleaseCapture")
+    SetTimer(SaveMainOpacity, -400)
+    return 0
 }
 
 OnExitSizeMove(wParam, lParam, msg, hwnd) {
@@ -1118,6 +1335,9 @@ BindDialog(name, *) {
     bClear  := dg.Add("Text", "x+10 yp w100 h32 0x200 Center Background" cBtn, "Clear")
     bCancel := dg.Add("Text", "x+10 yp w100 h32 0x200 Center Background" cBtn, "Cancel")
     def := dg.Add("Button", "Default x-300 y0 w10 h10")
+
+    for c in [keyBtn, mTog, mHold, bSave, bClear, bCancel]
+        RoundCtl(c, 12)
 
     RefreshDlg(*) {
         if st.cap
@@ -1531,6 +1751,28 @@ IconFile() {
     return A_ScriptDir "\icons\ml_" StrUpper(cOvBlue) ".ico"
 }
 
+SetWindowIcon(hwnd) {
+    global windowIcons, cOvBlue
+    if !windowIcons.Has(cOvBlue) {
+        path := IconFile()
+        if !FileExist(path)
+            return
+        smallSize := DllCall("GetSystemMetrics", "int", 49, "int")
+        largeSize := DllCall("GetSystemMetrics", "int", 11, "int")
+        small := DllCall("LoadImageW", "ptr", 0, "wstr", path, "uint", 1
+            , "int", smallSize, "int", smallSize, "uint", 0x10, "ptr")
+        large := DllCall("LoadImageW", "ptr", 0, "wstr", path, "uint", 1
+            , "int", largeSize, "int", largeSize, "uint", 0x10, "ptr")
+        if (!small || !large)
+            throw Error("Unable to load accent icon: " path)
+        windowIcons[cOvBlue] := {small: small, large: large}
+    }
+    icons := windowIcons[cOvBlue]
+    SendMessage(0x80, 0, icons.small, , "ahk_id " hwnd)
+    SendMessage(0x80, 1, icons.large, , "ahk_id " hwnd)
+    SendMessage(0x80, 2, icons.large, , "ahk_id " hwnd)
+}
+
 Elapsed(name) {
     sec := (A_TickCount - started.Get(name, A_TickCount)) // 1000
     if sec >= 3600
@@ -1539,49 +1781,62 @@ Elapsed(name) {
 }
 
 LogAdd(name, what) {
-    logs.InsertAt(1, FormatTime(, "HH:mm:ss") "   " DisplayName(name) "  -  " what)
-    if logs.Length > 200
+    logs.InsertAt(1, {tm: FormatTime(, "HH:mm:ss"), m: DisplayName(name) "  " what, on: what = "ON"})
+    if logs.Length > 100
         logs.Pop()
-    try actCtl.Value := LogText()
+    RenderLog()
 }
 
-LogText() {
-    out := ""
-    for line in logs
-        out .= line "`r`n"
-    return out = "" ? "Nothing yet. Turn a macro on." : out
+RenderLog() {
+    if !actCtl
+        return
+    try {
+        for i, c in actCtl {
+            has := i <= logs.Length
+            c.d.SetFont("c" (has && logs[i].on ? cOvBlue : cGray))
+            c.d.Text := has ? Chr(0x25CF) : ""
+            c.m.Text := has ? logs[i].m : (i = 1 ? "Nothing yet. Turn a macro on." : "")
+            c.tm.Text := has ? logs[i].tm : ""
+        }
+    }
 }
 
 ActivityPage(X, top) {
     global actCtl
-    g.SetFont("s11 bold c" cOvText, "Segoe UI")
-    g.Add("Text", "x" (X + 20) " y" (top + 14) " w300 h24", "Activity")
-    g.SetFont("s9 norm c" cOvText, "Consolas")
-    actCtl := g.Add("Edit", "x" (X + 20) " y" (top + 46) " w372 h280 ReadOnly Multi -E0x200 Background" cCard, LogText())
+    actCtl := []
+    Loop 8 {
+        y := top + 46 + (A_Index - 1) * 35
+        g.SetFont("s9 norm c" cOvBlue, "Segoe UI Symbol")
+        d := g.Add("Text", "x" (X + 20) " y" y " w28 h31 0x200 Center Background" cCard)
+        g.SetFont("s10 norm c" cOvText, "Segoe UI")
+        m := g.Add("Text", "x" (X + 48) " y" y " w270 h31 0x200 Background" cCard)
+        g.SetFont("s9 c" cOvMuted)
+        tm := g.Add("Text", "x" (X + 318) " y" y " w74 h31 0x200 Center Background" cCard)
+        actCtl.Push({d: d, m: m, tm: tm})
+    }
+    RenderLog()
     g.SetFont("s10 norm c" cOvText, "Segoe UI")
     AddBtn("Clear", X + 20, top + 338, ClearLog)
 }
 
 ClearLog(*) {
     global logs := []
-    try actCtl.Value := LogText()
+    RenderLog()
 }
 
 UpdateTimes() {
     for name, r in rows {
         txt := running.Has(name) ? Elapsed(name) : ""
-        try {
-            if r.tm.Text != txt
-                r.tm.Text := txt
+        if r.txt != txt {
+            r.txt := txt
+            RenderRow(name)
         }
     }
     for e in ovPool {
-        if running.Has(e.name) {
-            txt := DisplayName(e.name) "   " Elapsed(e.name)
-            try {
-                if e.nm.Text != txt
-                    e.nm.Text := txt
-            }
+        txt := running.Has(e.name) ? Elapsed(e.name) : ""
+        try {
+            if e.tm.Text != txt
+                e.tm.Text := txt
         }
     }
 }
@@ -1625,7 +1880,7 @@ StartCheck() {
 }
 
 PollCheck() {
-    global latestSha, latestMsg
+    global latestSha, latestMsg, updWhat, page
     static tries := 0
     try {
         if !chk.WaitForResponse(0) {
@@ -1638,7 +1893,9 @@ PollCheck() {
             latestSha := a[1]
             latestMsg := StrReplace(StrSplit(m[1], "\n")[1], '\"', '"')
             MarkUpdate()
-            try updWhat.Text := WhatsNew()
+            updWhat := WhatsNew()
+            if page = "updates"
+                DrawMainBackdrop()
         }
     }
     SetTimer PollCheck, 0
@@ -1651,4 +1908,255 @@ MarkUpdate() {
 
 WhatsNew() {
     return latestMsg = "" ? "" : "Latest change on GitHub:`n" latestMsg
+}
+
+CapturePanic(ctl, *) {
+    static busy := false
+    if busy
+        return
+    busy := true
+    ctl.Text := "Press a key...  (Esc cancels)"
+    for hk in activeHK
+        try Hotkey(hk, "Off")
+    if panicKey != ""
+        try Hotkey("$" panicKey, "Off")
+    ih := InputHook("T8")
+    ih.KeyOpt("{All}", "E")
+    ih.KeyOpt("{LCtrl}{RCtrl}{LAlt}{RAlt}{LShift}{RShift}{LWin}{RWin}", "-E")
+    ih.Start()
+    ih.Wait()
+    RegisterBinds()
+    SetPanic(panicKey)
+    if ih.EndReason = "EndKey" && ih.EndKey != "Escape" {
+        pre := ""
+        for c in ["^", "!", "+", "#"]
+            pre .= InStr(ih.EndMods, c) ? c : ""
+        SavePanic(pre ih.EndKey)
+    }
+    busy := false
+    Build()
+}
+
+NoAnim(hwnd) {
+    DllCall("dwmapi\DwmSetWindowAttribute", "ptr", hwnd, "int", 3, "int*", 1, "int", 4)
+}
+
+; Animate the banner, page backdrop, and overlay.
+BannerTick() {
+    global motionTime, motionLast
+    now := A_TickCount
+    dt := motionLast ? Min(now - motionLast, 100) : 33
+    motionLast := now
+    if !motion
+        return
+    motionTime += dt / 1000
+    if ov && fadeItems.Has("ov") && fadeItems["ov"].shown {
+        UpdateOverlayBackdrop(ovW, ovH, Round(50 * ovScale * dpi)
+            , Round(38 * ovScale * dpi), ovShown)
+    }
+    if g && WinActive("ahk_id " g.Hwnd) {
+        DrawBanner()
+        DrawMainBackdrop()
+    }
+}
+
+ToggleMotion(*) {
+    global motion := !motion
+    SafeWrite(motion ? 1 : 0, "Theme", "motion")
+    Build()
+}
+
+SetMainOpacityAtX(x) {
+    global mainOpacity, mainAlpha, mf, g
+    minX := 152, maxX := 396
+    x := Max(minX, Min(maxX, x))
+    opacity := Round(95 + 5 * (x - minX) / (maxX - minX))
+    if opacity = mainOpacity
+        return
+    mainOpacity := opacity
+    mainAlpha := Round(255 * mainOpacity / 100)
+    mf.a := mainAlpha, mf.t := mainAlpha, mf.active := false
+    WinSetTransparent(mainAlpha, "ahk_id " g.Hwnd)
+    DrawMainBackdrop()
+    SetTimer(SaveMainOpacity, -400)
+}
+
+SaveMainOpacity() {
+    global mainOpacity
+    SafeWrite(mainOpacity, "Theme", "mainOpacity")
+}
+
+DrawBanner() {
+    global motionTime
+    if !banner
+        return
+    t := motionTime * 0.53
+    bm := 0, gr := 0, hb := 0
+    try {
+        DllCall("gdiplus\GdipCreateBitmapFromScan0", "int", Round(536 * dpi), "int", Round(53 * dpi), "int", 0, "int", 0x26200A, "ptr", 0, "ptr*", &bm)
+        DllCall("gdiplus\GdipGetImageGraphicsContext", "ptr", bm, "ptr*", &gr)
+        DllCall("gdiplus\GdipSetSmoothingMode", "ptr", gr, "int", 4)
+        DllCall("gdiplus\GdipSetTextRenderingHint", "ptr", gr, "int", 5)
+        DllCall("gdiplus\GdipGraphicsClear", "ptr", gr, "uint", Argb(cOvBg))
+        DllCall("gdiplus\GdipScaleWorldTransform", "ptr", gr, "float", dpi, "float", dpi, "int", 0)
+        tint := Integer("0x" cOvBlue)
+        ; three slow drifting glows
+        Loop 3 {
+            i := A_Index
+            cx := 90 + (i - 1) * 180 + 70 * Sin(t * (0.5 + i * 0.17) + i * 2)
+            cy := 30 + 18 * Cos(t * 0.7 + i)
+            Loop 6 {
+                rad := 12 + A_Index * 11
+                RR(gr, 0x07000000 | tint, cx - rad, cy - rad, rad * 2, rad * 2, rad)
+            }
+        }
+        ; a few floating specks
+        Loop 10 {
+            px := Mod(A_Index * 57 + t * (6 + A_Index), 536)
+            py := 26 + 20 * Sin(t * 0.8 + A_Index * 1.7)
+            RR(gr, 0x55000000 | tint, px, py, 3, 3, 1.5)
+        }
+        RR(gr, 0xFF000000 | tint, 16, 12, 30, 30, 9)
+        Txt(gr, "ML", 0xFFFFFFFF, 16, 12, 30, 30, 13, 1)
+        Txt(gr, "Macro Launcher", Argb(cOvText), 56, 0, 250, 53, 18)
+        Txt(gr, running.Count " active", Argb(cOvBlue), 400, 0, 120, 53, 13, 2)
+        DllCall("gdiplus\GdipCreateHBITMAPFromBitmap", "ptr", bm, "ptr*", &hb, "uint", Argb(cOvBg))
+        SetOwnerBitmap(banner.Hwnd, hb)
+    }
+    DllCall("gdiplus\GdipDeleteGraphics", "ptr", gr)
+    DllCall("gdiplus\GdipDisposeImage", "ptr", bm)
+}
+
+DrawMainBackdrop() {
+    global bodyBg, bodyBgBmp, bodyBgH, page, motionTime, noMacros, mainOpacity
+        , updateVersion, updStatus, updWhat
+    if !bodyBg
+        return
+    t := motionTime * 1.9
+    uiScale := 1.25
+    w := 536, h := bodyBgH
+    bm := 0, gr := 0, hb := 0
+    try {
+        DllCall("gdiplus\GdipCreateBitmapFromScan0", "int", Round(w * dpi), "int", Round(h * dpi), "int", 0, "int", 0x26200A, "ptr", 0, "ptr*", &bm)
+        DllCall("gdiplus\GdipGetImageGraphicsContext", "ptr", bm, "ptr*", &gr)
+        DllCall("gdiplus\GdipSetSmoothingMode", "ptr", gr, "int", 4)
+        DllCall("gdiplus\GdipSetTextRenderingHint", "ptr", gr, "int", 5)
+        DllCall("gdiplus\GdipGraphicsClear", "ptr", gr, "uint", Argb(cOvBg))
+        DllCall("gdiplus\GdipScaleWorldTransform", "ptr", gr, "float", dpi, "float", dpi, "int", 0)
+
+        ; Low-contrast accent glows and sparse stars carry the header theme into the content area.
+        tint := Integer("0x" cOvBlue)
+        for i, glow in [[310, 78, 118], [495, 254, 92], [205, 326, 72]] {
+            cx := glow[1] + 20 * Sin(t + i * 1.4)
+            cy := glow[2] + 14 * Cos(t * 0.75 + i * 1.2)
+            Loop 7 {
+                layer := 8 - A_Index
+                rad := glow[3] * layer / 7
+                alpha := Round((2 + (8 - layer) * 0.65) * (0.82 + 0.18 * Sin(t * 0.65 + i)))
+                RR(gr, (alpha << 24) | tint, cx - rad, cy - rad, rad * 2, rad * 2, rad)
+            }
+        }
+        for i, star in [[150, 48], [208, 122], [298, 187], [390, 66], [480, 142]
+            , [170, 258], [265, 304], [356, 222], [450, 338], [510, 278]
+            , [235, 366], [405, 382]] {
+            phase := t * 0.7 + i * 1.3
+            x := star[1] + 3 * Sin(phase * 0.5)
+            y := star[2] + 2.5 * Cos(phase * 0.6)
+            haloAlpha := Round(36 + 10 * Sin(phase))
+            pointAlpha := Round(145 + 25 * Sin(phase))
+            RR(gr, (haloAlpha << 24) | tint, x - 3, y - 3, 6, 6, 3)
+            RR(gr, (pointAlpha << 24) | 0xBCCBFF, x - 0.8, y - 0.8, 1.6, 1.6, 0.8)
+        }
+        if page = "macros" && noMacros {
+            Txt(gr, "No macros yet. Click 'Open folder' and add your .ahk files."
+                , Argb(cOvMuted), 144, 16, 372, 40, 10 * uiScale, 0, 0, true)
+        } else if page = "macros" {
+            Txt(gr, "Click: toggle  -  Right-click: hotkey", Argb(cOvMuted)
+                , 144, bodyBgH - 90, 250, 28, 10 * uiScale)
+        } else if page = "settings" {
+            SectionPanel(gr, 132, 6, 392, 84)
+            SectionPanel(gr, 132, 100, 392, 82)
+            SectionPanel(gr, 132, 192, 392, 82)
+            SectionPanel(gr, 132, 280, 392, 44)
+            SectionPanel(gr, 132, 330, 392, 56)
+            accentColors := ["1E88D4", "7C5CFC", "17A673", "E0567A", "D9822B"]
+            for i, hex in accentColors {
+                swatchX := 162 + (i - 1) * 48
+                FillEllipse(gr, Argb(hex), swatchX - 18, 46, 36, 36)
+                if hex = cOvBlue
+                    DrawCheck(gr, swatchX, 64)
+            }
+            Txt(gr, "Accent color", Argb(cOvText), 144, 14, 300, 24, 10 * uiScale, 0, 1)
+            Txt(gr, "In-game overlay", Argb(cOvText), 144, 108, 300, 24, 10 * uiScale, 0, 1)
+            Txt(gr, "Panic key (stops every macro)", Argb(cOvText), 144, 200, 360, 24, 10 * uiScale, 0, 1)
+            Txt(gr, "Main menu opacity", Argb(cOvMuted), 144, 338, 220, 22, 10 * uiScale)
+            Txt(gr, mainOpacity "%", Argb(cOvText), 410, 338, 48, 22, 10 * uiScale, 2)
+            sliderMinX := 152, sliderMaxX := 396, sliderY := 370
+            sliderPos := Round(sliderMinX + (mainOpacity - 95) / 5 * (sliderMaxX - sliderMinX))
+            RR(gr, Argb(cCard), sliderMinX, sliderY - 2, sliderMaxX - sliderMinX, 4, 2)
+            if sliderPos > sliderMinX
+                RR(gr, Argb(cOvBlue), sliderMinX, sliderY - 2, sliderPos - sliderMinX, 4, 2)
+            RR(gr, Argb(cOvBlue), sliderPos - 6, sliderY - 8, 12, 16, 6)
+        } else if page = "updates" {
+            SectionPanel(gr, 132, 6, 392, 182)
+            if updWhat != ""
+                SectionPanel(gr, 132, 194, 392, 100)
+            Txt(gr, "Updates", Argb(cOvText), 144, 14, 360, 24, 10 * uiScale, 0, 1)
+            Txt(gr, "Installed version: " updateVersion, Argb(cOvMuted), 144, 44, 360, 22, 10 * uiScale)
+            Txt(gr, updStatus, Argb(cOvMuted), 144, 74, 370, 60, 10 * uiScale, 0, 0, true)
+            Txt(gr, updWhat, Argb(cOvMuted), 144, 200, 370, 80, 10 * uiScale, 0, 0, true)
+        } else if page = "activity" {
+            Txt(gr, "Activity", Argb(cOvText), 144, 14, 300, 24, 10 * uiScale, 0, 1)
+        }
+        DllCall("gdiplus\GdipCreateHBITMAPFromBitmap", "ptr", bm, "ptr*", &hb, "uint", Argb(cOvBg))
+    }
+    DllCall("gdiplus\GdipDeleteGraphics", "ptr", gr)
+    DllCall("gdiplus\GdipDisposeImage", "ptr", bm)
+    if !hb
+        return
+    SetOwnerBitmap(bodyBg.Hwnd, hb)
+    bodyBgBmp := hb
+}
+
+SetOwnerBitmap(hwnd, hb) {
+    global mainBitmaps
+    old := mainBitmaps.Get(hwnd, 0)
+    mainBitmaps[hwnd] := hb
+    DllCall("InvalidateRect", "ptr", hwnd, "ptr", 0, "int", false)
+    DllCall("UpdateWindow", "ptr", hwnd)
+    if old && old != hb
+        DllCall("DeleteObject", "ptr", old)
+}
+
+ReleaseOwnerBitmap(hwnd) {
+    global mainBitmaps
+    if mainBitmaps.Has(hwnd) {
+        DllCall("DeleteObject", "ptr", mainBitmaps[hwnd])
+        mainBitmaps.Delete(hwnd)
+    }
+}
+
+MainDrawItem(wParam, lParam, msg, hwnd) {
+    global mainBitmaps
+    hwndOffset := A_PtrSize = 8 ? 24 : 20
+    itemHwnd := NumGet(lParam, hwndOffset, "ptr")
+    if !mainBitmaps.Has(itemHwnd)
+        return
+    hdcOffset := hwndOffset + A_PtrSize
+    hdc := NumGet(lParam, hdcOffset, "ptr")
+    rectOffset := hdcOffset + A_PtrSize
+    left := NumGet(lParam, rectOffset, "int")
+    top := NumGet(lParam, rectOffset + 4, "int")
+    width := NumGet(lParam, rectOffset + 8, "int") - left
+    height := NumGet(lParam, rectOffset + 12, "int") - top
+    memDC := DllCall("CreateCompatibleDC", "ptr", hdc, "ptr")
+    if !memDC
+        return 1
+    bitmap := mainBitmaps[itemHwnd]
+    previous := DllCall("SelectObject", "ptr", memDC, "ptr", bitmap, "ptr")
+    DllCall("BitBlt", "ptr", hdc, "int", left, "int", top, "int", width, "int", height
+        , "ptr", memDC, "int", 0, "int", 0, "uint", 0x00CC0020)
+    DllCall("SelectObject", "ptr", memDC, "ptr", previous, "ptr")
+    DllCall("DeleteDC", "ptr", memDC)
+    return 1
 }
