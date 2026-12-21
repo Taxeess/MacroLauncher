@@ -1,4 +1,4 @@
-﻿#Requires AutoHotkey v2.0
+#Requires AutoHotkey v2.0
 #SingleInstance Force
 
 ; ---------------------------------------------------------------
@@ -105,7 +105,8 @@ UPDATE_OWNER := "Taxeess", UPDATE_REPO := "MacroLauncher", UPDATE_BRANCH := "mai
 logs := [], started := Map()
 actCtl := "", updTab := ""
 noMacros := false
-opacityDragging := false
+sliderDragging := false
+sliderDragTarget := ""
 latestSha := "", latestMsg := "", chk := ""
 panicKey := IniRead(iniFile, "Panic", "key", "^!End")
 ApplyTheme(IniRead(iniFile, "Theme", "style", "Dusk"))
@@ -125,8 +126,8 @@ DllCall("gdiplus\GdiplusStartup", "ptr*", &gdipToken, "ptr", si, "ptr", 0)
 UpdateTrayIcon()
 closeTray := IniRead(iniFile, "Options", "closeTray", "0") = "1"
 toastBottom := IniRead(iniFile, "Options", "toastBottom", "0") = "1"
-toastTime := Integer(IniRead(iniFile, "Options", "toastTime", "2600"))
-ovAlpha := Integer(IniRead(iniFile, "Options", "ovAlpha", "235"))
+toastTime := Max(1000, Min(20000, Integer(IniRead(iniFile, "Options", "toastTime", "2600"))))
+ovAlpha := Max(0, Min(255, Integer(IniRead(iniFile, "Options", "ovAlpha", "235"))))
 lowPower := IniRead(iniFile, "Options", "lowPower", "0") = "1"
 page := IniRead(iniFile, "Window", "tab", "macros")
 if !InStr("|macros|activity|themes|settings|options|updates|", "|" page "|")
@@ -137,8 +138,8 @@ LoadSettings()
 LoadBinds()
 RegisterBinds()
 OnMessage(0x201, OnLBtnDown)
-OnMessage(0x200, OnOpacityMouseMove)
-OnMessage(0x202, OnOpacityMouseUp)
+OnMessage(0x200, OnSliderMouseMove)
+OnMessage(0x202, OnSliderMouseUp)
 OnMessage(0x2B, MainDrawItem)
 OnMessage(0x232, OnExitSizeMove)
 OnExit(ShutDown)
@@ -289,11 +290,11 @@ SceneSlice(gr, x, y) {
 }
 
 ; Scenery for each theme, placed by fractions of the area it fills
-DrawScene(gr, fx, x, y, w, h, acc) {
+DrawScene(gr, fx, x, y, w, h, acc, animTime := -1) {
     DllCall("gdiplus\GdipSetClipRect", "ptr", gr, "float", x, "float", y, "float", w, "float", h, "int", 0)
     X_(f) => x + w * f
     Y_(f) => y + h * f
-    t := motion ? motionTime : 0.35
+    t := motion ? (animTime >= 0 ? animTime : motionTime) : 0.35
     if fx = "dusk" {
         ScGrad(gr, x, y, w, h, "2F2B55", "9A739C")
         Loop 4
@@ -341,7 +342,7 @@ DrawScene(gr, fx, x, y, w, h, acc) {
         ScLine(gr, ScCol(0xC0, acc), 2, [X_(0.01), Y_(0.12), X_(0.01), Y_(0.01), X_(0.14), Y_(0.01)])
         ScLine(gr, ScCol(0xC0, acc), 2, [X_(0.86), Y_(0.99), X_(0.99), Y_(0.99), X_(0.99), Y_(0.88)])
     }
-    t := motion ? motionTime : 0.35
+    t := motion ? (animTime >= 0 ? animTime : motionTime) : 0.35
     k := Min(1, w / 400)    ; shrink details on small previews
     if fx = "starlight" {
         ScGrad(gr, x, y, w, h, "060A1E", "1B2257")
@@ -647,10 +648,11 @@ DisplayName(name) {
 ; ===============================================================
 
 Build(fadeIn := false) {
-    global banner, bodyBg, bodyBgBmp, bodyBgH, actCtl, updTab, updWhat, updateVersion, noMacros, g, rows, hoverMap, curGrp, ctlName, btns, hdrCount, tabBar, updStatus, macroPage, mainAlpha, opacityDragging
-    if opacityDragging
+    global banner, bodyBg, bodyBgBmp, bodyBgH, actCtl, updTab, updWhat, updateVersion, noMacros, g, rows, hoverMap, curGrp, ctlName, btns, hdrCount, tabBar, updStatus, macroPage, mainAlpha, sliderDragging, sliderDragTarget
+    if sliderDragging
         DllCall("ReleaseCapture")
-    opacityDragging := false
+    sliderDragging := false
+    sliderDragTarget := ""
     old := g
     pos := ""
     if old && WinGetMinMax("ahk_id " old.Hwnd) != -1 {
@@ -1272,7 +1274,7 @@ DialogHeader(win, w, title, sub) {
 BuildToast() {
     global toasts
     for t in toasts
-        try t.gui.Destroy()
+        DestroyToast(t)
     toasts := []
 }
 
@@ -1281,8 +1283,24 @@ ShowToast(title, sub, accent) {
     t := Gui("+AlwaysOnTop -Caption +ToolWindow -DPIScale +E0x08000000 +E0x80000 +E0x20")
     t.BackColor := cRowCard
     t.MarginX := 0, t.MarginY := 0
+    bitmap := ToastBitmap(title, sub, accent, A_TickCount / 1000)
+    picture := t.Add("Picture", "x0 y0 w" w " h" (h - barH), "HBITMAP:" bitmap)
+    bar := t.Add("Text", "x0 y" (h - barH) " w" w " h" barH " Background" accent)
+    RoundWindow(t.Hwnd, cOvBorder)
+    style := DllCall("GetClassLongPtr", "ptr", t.Hwnd, "int", -26, "ptr")
+    DllCall("SetClassLongPtr", "ptr", t.Hwnd, "int", -26, "ptr", style | 0x20000)
+    y := ToastY(toasts.Length + 1, h)
+    WinSetTransparent(0, t.Hwnd)
+    t.Show("NoActivate x" A_ScreenWidth " y" y " w" w " h" h)
+    toasts.Push({gui: t, picture: picture, bitmap: bitmap, bar: bar, w: w, h: h, y: y
+        , title: title, sub: sub, accent: accent, born: A_TickCount, frameAt: A_TickCount, p: 0})
+    if toasts.Length > 5
+        DestroyToast(toasts.RemoveAt(1))
+}
+
+ToastBitmap(title, sub, accent, animTime) {
     NewCanvas(300, 61, &bm, &gr)
-    DrawScene(gr, themeFx, 0, 0, 300, 61, cOvBlue)
+    DrawScene(gr, themeFx, 0, 0, 300, 61, cOvBlue, animTime)
     RR(gr, ScCol(0x70, cRowCard), 0, 0, 300, 61, 1)
     RR(gr, Argb(accent), 12, 12, 38, 38, 11)
     if accent = cGray
@@ -1291,17 +1309,33 @@ ShowToast(title, sub, accent) {
         DrawCheck(gr, 31, 31)
     Txt(gr, title, Argb(cOvText), 60, 7, 232, 26, 14.5, 0, 1)
     Txt(gr, sub, Argb(cOvMuted), 60, 32, 232, 22, 12)
-    t.Add("Picture", "x0 y0 w" w " h" (h - barH), "HBITMAP:" CanvasBitmap(bm, gr))
-    bar := t.Add("Text", "x0 y" (h - barH) " w" w " h" barH " Background" accent)
-    RoundWindow(t.Hwnd, cOvBorder)
-    style := DllCall("GetClassLongPtr", "ptr", t.Hwnd, "int", -26, "ptr")
-    DllCall("SetClassLongPtr", "ptr", t.Hwnd, "int", -26, "ptr", style | 0x20000)
-    y := ToastY(toasts.Length + 1, h)
-    WinSetTransparent(0, t.Hwnd)
-    t.Show("NoActivate x" A_ScreenWidth " y" y " w" w " h" h)
-    toasts.Push({gui: t, bar: bar, w: w, h: h, y: y, born: A_TickCount, p: 0})
-    if toasts.Length > 5
-        toasts.RemoveAt(1).gui.Destroy()
+    return CanvasBitmap(bm, gr)
+}
+
+UpdateToastFrame(t, now) {
+    bitmap := ToastBitmap(t.title, t.sub, t.accent, now / 1000)
+    if !bitmap
+        return
+    old := SendMessage(0x172, 0, bitmap, t.picture.Hwnd)
+    if SendMessage(0x173, 0, 0, t.picture.Hwnd) != bitmap {
+        if old
+            SendMessage(0x172, 0, old, t.picture.Hwnd)
+        DllCall("DeleteObject", "ptr", bitmap)
+        return
+    }
+    t.bitmap := bitmap
+    DllCall("InvalidateRect", "ptr", t.picture.Hwnd, "ptr", 0, "int", false)
+    DllCall("UpdateWindow", "ptr", t.picture.Hwnd)
+    if old
+        DllCall("DeleteObject", "ptr", old)
+}
+
+DestroyToast(t) {
+    t.gui.Destroy()
+    if t.bitmap {
+        DllCall("DeleteObject", "ptr", t.bitmap)
+        t.bitmap := 0
+    }
 }
 
 ToastY(i, h) {
@@ -1318,41 +1352,40 @@ OptionsPage(X, top) {
     g.SetFont("s10 norm c" cOvText, "Segoe UI")
     AddBtn("Close button:  " (closeTray ? "hides to tray" : "quits"), X + 20, top + 48, CycleOption.Bind("closeTray"), 360)
     AddBtn("Popup corner:  " (toastBottom ? "bottom right" : "top right"), X + 20, top + 94, CycleOption.Bind("toastBottom"), 360)
-    AddBtn("Popup time:  " Round(toastTime / 1000, 1) " s", X + 20, top + 140, CycleOption.Bind("toastTime"), 360)
-    AddBtn("Overlay opacity:  " Round(ovAlpha / 255 * 100) "%", X + 20, top + 186, CycleOption.Bind("ovAlpha"), 360)
     AddBtn("Animation:  " (lowPower ? "low power" : "smooth"), X + 20, top + 232, CycleOption.Bind("lowPower"), 360)
 }
 
 CycleOption(which, *) {
-    global closeTray, toastBottom, toastTime, ovAlpha, lowPower
+    global closeTray, toastBottom, lowPower
     if which = "closeTray"
         value := closeTray := !closeTray
     else if which = "toastBottom"
         value := toastBottom := !toastBottom
-    else if which = "toastTime"
-        value := toastTime := toastTime < 2600 ? 2600 : toastTime < 4000 ? 4000 : 1500
-    else if which = "ovAlpha"
-        value := ovAlpha := ovAlpha < 190 ? 190 : ovAlpha < 235 ? 235 : ovAlpha < 255 ? 255 : 150
     else {
         value := lowPower := !lowPower
         SetTimer BannerTick, lowPower ? 66 : 30
     }
     SafeWrite(value, "Options", which)
     Build()
-    if which = "toastBottom" || which = "toastTime"
+    if which = "toastBottom"
         ShowToast("Popup preview", "This is how popups look", cOvBlue)
 }
 
 ToastTick(now, dt) {
+    global motion, lowPower
     i := 1
     while i <= toasts.Length {
         t := toasts[i]
         age := now - t.born
         t.p := StepVal(t.p, age < toastTime ? 1 : 0, dt, 260)
         if age >= toastTime && t.p = 0 {
-            t.gui.Destroy()
+            DestroyToast(t)
             toasts.RemoveAt(i)
             continue
+        }
+        if motion && now - t.frameAt >= (lowPower ? 132 : 66) {
+            UpdateToastFrame(t, now)
+            t.frameAt := now
         }
         e := Ease(t.p)
         t.y += (ToastY(i, t.h) - t.y) * Min(1, dt / 80)
@@ -1632,8 +1665,8 @@ ExitEdit() {
 }
 
 OnLBtnDown(wParam, lParam, msg, hwnd) {
-    global resizing, ovScale, ov, ovGrip, ovDone, page, bodyBg, opacityDragging, g
-    if ((page = "settings" || page = "themes") && bodyBg && g
+    global resizing, ovScale, ov, ovGrip, ovDone, page, bodyBg, sliderDragging, sliderDragTarget, g
+    if ((page = "settings" || page = "themes" || page = "options") && bodyBg && g
         && (hwnd = g.Hwnd || DllCall("IsChild", "ptr", g.Hwnd, "ptr", hwnd))) {
         x := lParam & 0xFFFF, y := (lParam >> 16) & 0xFFFF
         if x >= 0x8000
@@ -1665,9 +1698,24 @@ OnLBtnDown(wParam, lParam, msg, hwnd) {
             }
         }
         if (page = "settings" && x >= 144 && x <= 404 && y >= 356 && y <= 384) {
-            opacityDragging := true
+            sliderDragging := true
+            sliderDragTarget := "main"
             DllCall("SetCapture", "ptr", bodyBg.Hwnd)
             SetMainOpacityAtX(x)
+            return 0
+        }
+        if (page = "options" && x >= 144 && x <= 504 && y >= 132 && y <= 176) {
+            sliderDragging := true
+            sliderDragTarget := "popupTime"
+            DllCall("SetCapture", "ptr", bodyBg.Hwnd)
+            SetPopupTimeAtX(x)
+            return 0
+        }
+        if (page = "options" && x >= 144 && x <= 504 && y >= 184 && y <= 224) {
+            sliderDragging := true
+            sliderDragTarget := "overlay"
+            DllCall("SetCapture", "ptr", bodyBg.Hwnd)
+            SetOverlayOpacityAtX(x)
             return 0
         }
     }
@@ -1694,27 +1742,44 @@ OnLBtnDown(wParam, lParam, msg, hwnd) {
     }
 }
 
-OnOpacityMouseMove(wParam, lParam, msg, hwnd) {
-    global opacityDragging, bodyBg
-    if (!opacityDragging || !bodyBg || hwnd != bodyBg.Hwnd)
+OnSliderMouseMove(wParam, lParam, msg, hwnd) {
+    global sliderDragging, sliderDragTarget, bodyBg
+    if (!sliderDragging || !bodyBg || hwnd != bodyBg.Hwnd)
         return
     x := lParam & 0xFFFF
     if x >= 0x8000
         x -= 0x10000
-    SetMainOpacityAtX(Round(x / dpi))
+    if sliderDragTarget = "overlay"
+        SetOverlayOpacityAtX(Round(x / dpi))
+    else if sliderDragTarget = "popupTime"
+        SetPopupTimeAtX(Round(x / dpi))
+    else
+        SetMainOpacityAtX(Round(x / dpi))
 }
 
-OnOpacityMouseUp(wParam, lParam, msg, hwnd) {
-    global opacityDragging, bodyBg
-    if (!opacityDragging || !bodyBg || hwnd != bodyBg.Hwnd)
+OnSliderMouseUp(wParam, lParam, msg, hwnd) {
+    global sliderDragging, sliderDragTarget, bodyBg
+    if (!sliderDragging || !bodyBg || hwnd != bodyBg.Hwnd)
         return
     x := lParam & 0xFFFF
     if x >= 0x8000
         x -= 0x10000
-    SetMainOpacityAtX(Round(x / dpi))
-    opacityDragging := false
+    if sliderDragTarget = "overlay" {
+        SetOverlayOpacityAtX(Round(x / dpi))
+        SetTimer(SaveOverlayOpacity, -400)
+    } else if sliderDragTarget = "popupTime" {
+        SetPopupTimeAtX(Round(x / dpi))
+        SetTimer(SavePopupTime, -400)
+    } else {
+        SetMainOpacityAtX(Round(x / dpi))
+        SetTimer(SaveMainOpacity, -400)
+    }
+    showPreview := sliderDragTarget = "popupTime"
+    sliderDragging := false
+    sliderDragTarget := ""
     DllCall("ReleaseCapture")
-    SetTimer(SaveMainOpacity, -400)
+    if showPreview
+        ShowToast("Popup preview", "This is how popups look", cOvBlue)
     return 0
 }
 
@@ -2397,9 +2462,44 @@ SetMainOpacityAtX(x) {
     SetTimer(SaveMainOpacity, -400)
 }
 
+SetOverlayOpacityAtX(x) {
+    global ovAlpha
+    minX := 152, maxX := 496
+    x := Max(minX, Min(maxX, x))
+    alpha := Round(255 * (x - minX) / (maxX - minX))
+    if alpha = ovAlpha
+        return
+    ovAlpha := alpha
+    DrawMainBackdrop()
+    UpdateOverlay()
+    SetTimer(SaveOverlayOpacity, -400)
+}
+
+SetPopupTimeAtX(x) {
+    global toastTime
+    minX := 152, maxX := 496
+    x := Max(minX, Min(maxX, x))
+    duration := Round((1000 + 19000 * (x - minX) / (maxX - minX)) / 100) * 100
+    if duration = toastTime
+        return
+    toastTime := duration
+    DrawMainBackdrop()
+    SetTimer(SavePopupTime, -400)
+}
+
 SaveMainOpacity() {
     global mainOpacity
     SafeWrite(mainOpacity, "Theme", "mainOpacity")
+}
+
+SavePopupTime() {
+    global toastTime
+    SafeWrite(toastTime, "Options", "toastTime")
+}
+
+SaveOverlayOpacity() {
+    global ovAlpha
+    SafeWrite(ovAlpha, "Options", "ovAlpha")
 }
 
 DrawBanner() {
@@ -2444,7 +2544,7 @@ DrawBanner() {
 }
 
 DrawMainBackdrop() {
-    global bodyBg, bodyBgBmp, bodyBgH, page, motionTime, noMacros, mainOpacity
+    global bodyBg, bodyBgBmp, bodyBgH, page, motionTime, noMacros, mainOpacity, ovAlpha, toastTime
         , updateVersion, updStatus, updWhat
     if !bodyBg
         return
@@ -2518,6 +2618,22 @@ DrawMainBackdrop() {
         } else if page = "options" {
             SectionPanel(gr, 132, 6, 392, 290)
             Txt(gr, "Options", Argb(cOvText), 144, 14, 300, 24, 10 * uiScale, 0, 1)
+            Txt(gr, "Popup time", Argb(cOvMuted), 144, 136, 220, 22, 10 * uiScale)
+            Txt(gr, Round(toastTime / 1000, 1) " s", Argb(cOvText), 456, 136, 48, 22, 10 * uiScale, 2)
+            popupSliderMinX := 152, popupSliderMaxX := 496, popupSliderY := 164
+            popupSliderPos := Round(popupSliderMinX + (toastTime - 1000) / 19000 * (popupSliderMaxX - popupSliderMinX))
+            RR(gr, Argb(cCard), popupSliderMinX, popupSliderY - 2, popupSliderMaxX - popupSliderMinX, 4, 2)
+            if popupSliderPos > popupSliderMinX
+                RR(gr, Argb(cOvBlue), popupSliderMinX, popupSliderY - 2, popupSliderPos - popupSliderMinX, 4, 2)
+            RR(gr, Argb(cOvBlue), popupSliderPos - 6, popupSliderY - 8, 12, 16, 6)
+            Txt(gr, "Overlay opacity", Argb(cOvMuted), 144, 182, 220, 22, 10 * uiScale)
+            Txt(gr, Round(ovAlpha / 255 * 100) "%", Argb(cOvText), 456, 182, 48, 22, 10 * uiScale, 2)
+            sliderMinX := 152, sliderMaxX := 496, sliderY := 216
+            sliderPos := Round(sliderMinX + ovAlpha / 255 * (sliderMaxX - sliderMinX))
+            RR(gr, Argb(cCard), sliderMinX, sliderY - 2, sliderMaxX - sliderMinX, 4, 2)
+            if sliderPos > sliderMinX
+                RR(gr, Argb(cOvBlue), sliderMinX, sliderY - 2, sliderPos - sliderMinX, 4, 2)
+            RR(gr, Argb(cOvBlue), sliderPos - 6, sliderY - 8, 12, 16, 6)
         } else if page = "themes" {
             DrawThemePage(gr)
         } else if page = "updates" {
