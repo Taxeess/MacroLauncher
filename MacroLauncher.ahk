@@ -331,7 +331,7 @@ Build(fadeIn := false) {
     g.SetFont("s13 bold c" cOvText, "Segoe UI")
     g.Add("Text", "x20 y0 w280 h" headH " 0x200", "Macro Launcher")
     g.SetFont("s10 bold c" cOvBlue)
-    hdrCount := g.Add("Text", "x" (SW + 292) " y0 w100 h" headH " 0x200 Right", running.Count " active")
+    hdrCount := g.Add("Text", "x" (SW + 292) " y0 w100 h" (headH - 2) " 0x200 Right", running.Count " active")
     g.Add("Text", "x0 y" (headH - 1) " w" (SW + W) " h1 Background" cOvBorder)
     g.Add("Text", "x" (SW - 1) " y" headH " w1 h" bodyH " Background" cOvBorder)
     g.SetFont("s10 norm c" cOvText)
