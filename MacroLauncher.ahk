@@ -93,6 +93,10 @@ page := "macros"
 macroPage := 1
 tabBar := "", updStatus := ""
 UPDATE_OWNER := "Taxeess", UPDATE_REPO := "MacroLauncher", UPDATE_BRANCH := "main"
+logs := [], started := Map()
+actCtl := "", updTab := "", updWhat := ""
+latestSha := "", latestMsg := "", chk := ""
+panicKey := IniRead(iniFile, "Panic", "key", "^!End")
 ApplyAccent(IniRead(iniFile, "Theme", "accent", "1E88D4"))
 
 ahkExe := A_IsCompiled ? A_ProgramFiles "\AutoHotkey\v2\AutoHotkey64.exe" : A_AhkPath
@@ -103,11 +107,14 @@ RegisterBinds()
 OnMessage(0x201, OnLBtnDown)
 OnMessage(0x232, OnExitSizeMove)
 OnExit(ShutDown)
+SetPanic(panicKey)
+SetTimer UpdateTimes, 500
 SetTimer CheckAlive, 1500
 SetTimer CheckHover, 40
 SetTimer Tick, 15
 BuildToast()
 Build(true)
+StartCheck()
 
 ; ===============================================================
 ;  Helpers: colors, easing, ini
@@ -237,7 +244,7 @@ RegisterBinds() {
     }
     activeHK := []
     for name, b in binds {
-        if !FileExist(macroDir "\" name)
+        if b.key = panicKey || !FileExist(macroDir "\" name)
             continue
         base := RegExReplace(b.key, "^[\^!+#]+")
         hk := "$" b.key
@@ -300,7 +307,7 @@ DisplayName(name) {
 ; ===============================================================
 
 Build(fadeIn := false) {
-    global g, rows, hoverMap, curGrp, ctlName, btns, hdrCount, tabBar, updStatus, macroPage
+    global actCtl, updTab, updWhat, g, rows, hoverMap, curGrp, ctlName, btns, hdrCount, tabBar, updStatus, macroPage
     old := g
     pos := ""
     if old && WinGetMinMax("ahk_id " old.Hwnd) != -1 {
@@ -309,6 +316,7 @@ Build(fadeIn := false) {
     }
     rows := Map(), hoverMap := Map(), ctlName := Map()
     btns := [], curGrp := 0, updStatus := ""
+    actCtl := "", updWhat := ""
 
     files := ListMacros()
     SW := 124, W := 412, rowH := 46, headH := 54
@@ -319,7 +327,7 @@ Build(fadeIn := false) {
     shown := []
     Loop Min(per, files.Length - (macroPage - 1) * per)
         shown.Push(files[(macroPage - 1) * per + A_Index])
-    bodyH := Max(330, shown.Length * (rowH + 1) + 140)
+    bodyH := Max(390, shown.Length * (rowH + 1) + 140)
 
     g := Gui("-MaximizeBox", "Macro Launcher")
     g.BackColor := cOvBg
@@ -329,22 +337,33 @@ Build(fadeIn := false) {
 
     ; header, sidebar, divider lines
     g.SetFont("s13 bold c" cOvText, "Segoe UI")
-    g.Add("Text", "x20 y0 w280 h" headH " 0x200", "Macro Launcher")
+    tx0 := 20
+    if FileExist(IconFile()) {
+        g.Add("Picture", "x16 y13 w28 h28", IconFile())
+        tx0 := 54
+    }
+    g.Add("Text", "x" tx0 " y0 w250 h" headH " 0x200", "Macro Launcher")
     g.SetFont("s10 bold c" cOvBlue)
     hdrCount := g.Add("Text", "x" (SW + 292) " y0 w100 h" (headH - 2) " 0x200 Right", running.Count " active")
     g.Add("Text", "x0 y" (headH - 1) " w" (SW + W) " h1 Background" cOvBorder)
     g.Add("Text", "x" (SW - 1) " y" headH " w1 h" bodyH " Background" cOvBorder)
     g.SetFont("s10 norm c" cOvText)
-    for i, t in ["Macros", "Settings", "Updates"] {
+    for i, t in ["Macros", "Activity", "Settings", "Updates"] {
         ty0 := headH + 12 + (i - 1) * 44
         on := (StrLower(t) = page)
         AddBtn(t, 12, ty0, SwitchPage.Bind(StrLower(t)), 100, on ? cCard : cOvBg, on ? cCard : cCardHover)
+        if t = "Updates" {
+            updTab := btns[btns.Length].ctl
+            MarkUpdate()
+        }
         if on
             tabBar := {ctl: g.Add("Text", "x3 y" (ty0 + 17) " w3 h0 Background" cOvBlue), y: ty0, t: 0}
     }
 
     X := SW
-    if page = "settings"
+    if page = "activity"
+        ActivityPage(X, headH)
+    else if page = "settings"
         SettingsPage(X, headH)
     else if page = "updates"
         UpdatesPage(X, headH)
@@ -362,7 +381,9 @@ Build(fadeIn := false) {
         g.SetFont("s9 norm c" cDotOff, "Segoe UI Symbol")
         dotC := g.Add("Text", "x" (X + 0) " y" y " w34 h" rowH " 0x200 Center Background" cRow, Chr(0x25CF))
         g.SetFont("s11 norm c" cOvText, "Segoe UI")
-        nameC := g.Add("Text", "x" (X + 34) " y" y " w176 h" rowH " 0x200 Background" cRow, DisplayName(name))
+        nameC := g.Add("Text", "x" (X + 34) " y" y " w128 h" rowH " 0x200 Background" cRow, DisplayName(name))
+        g.SetFont("s9 norm c" cOvMuted, "Segoe UI")
+        timeC := g.Add("Text", "x" (X + 162) " y" y " w48 h" rowH " 0x200 Right Background" cRow, running.Has(name) ? Elapsed(name) : "")
         g.SetFont("s11 norm c" cRow, "Segoe UI Symbol")
         pen := g.Add("Text", "x" (X + 210) " y" y " w26 h" rowH " 0x200 Center Background" cRow, Chr(0x270E))
         g.SetFont("s9 bold c" cRow, "Consolas")
@@ -376,19 +397,19 @@ Build(fadeIn := false) {
         g.Add("Text", "x" X " y" (y + rowH) " w" W " h1 Background" cOvBorder)
 
         isOn := running.Has(name)
-        r := {dot: dotC, nm: nameC, pen: pen, code: code, key: keyC, sw: swC, pill: pill
-            , bgs: [dotC, nameC, pen, code, keyC, swC]
+        r := {tm: timeC, dot: dotC, nm: nameC, pen: pen, code: code, key: keyC, sw: swC, pill: pill
+            , bgs: [timeC, dotC, nameC, pen, code, keyC, swC]
             , editable: editable, bound: binds.Has(name)
             , h: 0, hT: 0, o: isOn ? 1 : 0, oT: isOn ? 1 : 0, ptxt: "OFF"}
         rows[name] := r
         RenderRow(name)
 
         grp := {enter: EnterRow.Bind(name), leave: LeaveRow.Bind(name)}
-        for c in [dotC, nameC, pen, code, keyC, swC, pill] {
+        for c in [timeC, dotC, nameC, pen, code, keyC, swC, pill] {
             hoverMap[c.Hwnd] := grp
             ctlName[c.Hwnd] := name
         }
-        for c in [dotC, nameC, swC, pill]
+        for c in [timeC, dotC, nameC, swC, pill]
             c.OnEvent("Click", Toggle.Bind(name))
         pen.OnEvent("Click", Rename.Bind(name))
         keyC.OnEvent("Click", BindDialog.Bind(name))
@@ -470,6 +491,12 @@ SettingsPage(X, top) {
     bOv := AddBtn("Overlay: " (ovEnabled ? "ON" : "OFF"), X + 20, top + 142, (*) => 0)
     bPop := AddBtn("Popups: " (popups ? "ON" : "OFF"), X + 148, top + 142, (*) => 0)
     AddBtn("Move / resize", X + 276, top + 142, (*) => (editMode ? ExitEdit() : EnterEdit()))
+    g.SetFont("s11 bold c" cOvText)
+    g.Add("Text", "x" (X + 20) " y" (top + 200) " w360 h24", "Panic key (stops every macro)")
+    g.SetFont("s10 norm c000000")
+    hkC := g.Add("Hotkey", "x" (X + 20) " y" (top + 235) " w200", panicKey)
+    g.SetFont("s10 norm c" cOvText)
+    AddBtn("Save key", X + 236, top + 230, (*) => SavePanic(hkC.Value))
     bOv.OnEvent("Click", ToggleOverlay.Bind(bOv))
     bPop.OnEvent("Click", TogglePopups.Bind(bPop))
 }
@@ -479,6 +506,8 @@ ApplyAccent(hex) {
     if !RegExMatch(hex, "i)^[0-9A-F]{6}$")
         hex := "1E88D4"
     cOvBlue := hex, cAccent := hex
+    if FileExist(IconFile())
+        TraySetIcon(IconFile(), , true)
     cAccentHov := Lerp(hex, "FFFFFF", 0.2)
 }
 
@@ -507,6 +536,7 @@ UpdatesPage(X, top) {
     g.SetFont("s10 norm c" cOvMuted)
     g.Add("Text", "x" (X + 20) " y" (top + 44) " w360 h22", "Installed version: " (ver = "" ? "unknown" : SubStr(ver, 1, 7)))
     updStatus := g.Add("Text", "x" (X + 20) " y" (top + 74) " w370 h60", "Gets the latest version from GitHub. Your hotkeys and settings are kept.")
+    updWhat := g.Add("Text", "x" (X + 20) " y" (top + 200) " w370 h80", WhatsNew())
     g.SetFont("s10 norm c" cOvText)
     AddBtn("Update", X + 20, top + 146, DoUpdate, 140, cAccent, cAccentHov)
 }
@@ -1438,6 +1468,8 @@ StartMacro(name) {
         return false
     }
     running[name] := pid
+    started[name] := A_TickCount
+    LogAdd(name, "ON")
     return true
 }
 
@@ -1445,6 +1477,7 @@ StopMacro(name) {
     if running.Has(name) {
         pid := running[name]
         running.Delete(name)
+        LogAdd(name, "OFF after " Elapsed(name))
         ; ask it to close first so it can release keys and run OnExit
         try {
             if WinExist("ahk_class AutoHotkey ahk_pid " pid) {
@@ -1483,9 +1516,139 @@ CheckAlive() {
     for name, pid in running.Clone() {
         if !ProcessExist(pid) {
             running.Delete(name)
+            LogAdd(name, "stopped on its own after " Elapsed(name))
             ApplyRow(name)
             UpdateOverlay()
             Notify(name, false)
         }
     }
+}
+; ===============================================================
+;  Activity, timers, panic key, update check
+; ===============================================================
+
+IconFile() {
+    return A_ScriptDir "\icons\ml_" StrUpper(cOvBlue) ".ico"
+}
+
+Elapsed(name) {
+    sec := (A_TickCount - started.Get(name, A_TickCount)) // 1000
+    if sec >= 3600
+        return Format("{}:{:02}:{:02}", sec // 3600, Mod(sec // 60, 60), Mod(sec, 60))
+    return Format("{:02}:{:02}", sec // 60, Mod(sec, 60))
+}
+
+LogAdd(name, what) {
+    logs.InsertAt(1, FormatTime(, "HH:mm:ss") "   " DisplayName(name) "  -  " what)
+    if logs.Length > 200
+        logs.Pop()
+    try actCtl.Value := LogText()
+}
+
+LogText() {
+    out := ""
+    for line in logs
+        out .= line "`r`n"
+    return out = "" ? "Nothing yet. Turn a macro on." : out
+}
+
+ActivityPage(X, top) {
+    global actCtl
+    g.SetFont("s11 bold c" cOvText, "Segoe UI")
+    g.Add("Text", "x" (X + 20) " y" (top + 14) " w300 h24", "Activity")
+    g.SetFont("s9 norm c" cOvText, "Consolas")
+    actCtl := g.Add("Edit", "x" (X + 20) " y" (top + 46) " w372 h280 ReadOnly Multi -E0x200 Background" cCard, LogText())
+    g.SetFont("s10 norm c" cOvText, "Segoe UI")
+    AddBtn("Clear", X + 20, top + 338, ClearLog)
+}
+
+ClearLog(*) {
+    global logs := []
+    try actCtl.Value := LogText()
+}
+
+UpdateTimes() {
+    for name, r in rows {
+        txt := running.Has(name) ? Elapsed(name) : ""
+        try {
+            if r.tm.Text != txt
+                r.tm.Text := txt
+        }
+    }
+    for e in ovPool {
+        if running.Has(e.name) {
+            txt := DisplayName(e.name) "   " Elapsed(e.name)
+            try {
+                if e.nm.Text != txt
+                    e.nm.Text := txt
+            }
+        }
+    }
+}
+
+SetPanic(key) {
+    if key != ""
+        try Hotkey("$" key, Panic, "On")
+}
+
+Panic(*) {
+    StopAll()
+    ShowToast("All macros stopped", "Panic key", cGray)
+}
+
+SavePanic(key) {
+    global panicKey
+    for name, b in binds {
+        if b.key = key {
+            ShowToast("Key already in use", DisplayName(name), cGray)
+            return
+        }
+    }
+    if panicKey != ""
+        try Hotkey("$" panicKey, "Off")
+    panicKey := key
+    SetPanic(key)
+    RegisterBinds()
+    SafeWrite(key, "Panic", "key")
+    ShowToast("Panic key saved", key = "" ? "None" : KeyDisplay(key), cOvBlue)
+}
+
+StartCheck() {
+    global chk
+    try {
+        chk := ComObject("WinHttp.WinHttpRequest.5.1")
+        chk.Open("GET", "https://api.github.com/repos/" UPDATE_OWNER "/" UPDATE_REPO "/commits/" UPDATE_BRANCH, true)
+        chk.SetRequestHeader("User-Agent", UPDATE_REPO)
+        chk.Send()
+        SetTimer PollCheck, 300
+    }
+}
+
+PollCheck() {
+    global latestSha, latestMsg
+    static tries := 0
+    try {
+        if !chk.WaitForResponse(0) {
+            if ++tries > 40
+                SetTimer PollCheck, 0
+            return
+        }
+        txt := chk.ResponseText
+        if chk.Status = 200 && RegExMatch(txt, '"sha":\s*"(\w+)"', &a) && RegExMatch(txt, '"message":\s*"((?:[^"\\]|\\.)*)"', &m) {
+            latestSha := a[1]
+            latestMsg := StrReplace(StrSplit(m[1], "\n")[1], '\"', '"')
+            MarkUpdate()
+            try updWhat.Text := WhatsNew()
+        }
+    }
+    SetTimer PollCheck, 0
+}
+
+MarkUpdate() {
+    if latestSha != "" && latestSha != LocalVersion()
+        try updTab.Text := "Updates  " Chr(0x25CF)
+}
+
+WhatsNew() {
+    return latestMsg = "" ? "" : "Latest change on GitHub:`n" latestMsg
 }
