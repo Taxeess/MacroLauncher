@@ -156,6 +156,8 @@ for i, tabName in ["macros", "activity", "themes", "settings", "sound", "options
     Hotkey "^" i, SwitchPage.Bind(tabName)
 HotIf
 panicBusy := false
+moveBtn := ""
+popKey := "", popAt := 0
 SetTimer WatchMacros, 2000
 alwaysTop := IniRead(iniFile, "Options", "alwaysTop", "0") = "1"
 startHidden := IniRead(iniFile, "Options", "startHidden", "0") = "1"
@@ -177,6 +179,7 @@ LoadSettings()
 LoadBinds()
 RegisterBinds()
 OnMessage(0x201, OnLBtnDown)
+OnMessage(0x203, OnLBtnDown)
 OnMessage(0x200, OnSliderMouseMove)
 OnMessage(0x202, OnSliderMouseUp)
 OnMessage(0x2B, MainDrawItem)
@@ -248,6 +251,7 @@ ApplyTheme(name) {
 }
 
 SetTheme(name) {
+    global popKey := name, popAt := A_TickCount
     ApplyTheme(name)
     SafeWrite(themeName, "Theme", "style")
     RefreshAccent()
@@ -269,6 +273,7 @@ DrawThemePage(gr) {
         ThemeCardPos(i, &x, &y)
         c := tm.c
         sel := tm.name = themeName, hov := tm.name = themeHover && !sel
+        state := ScaleAround(gr, x + 60, y + 33, 1 + (hov ? 0.04 : 0) + 0.08 * PopAmount(tm.name))
         RR(gr, 0x16000000, x, y + 3, 120, 66, 12)
         if sel {
             RR(gr, ScCol(0x44, cOvBlue), x - 3, y - 3, 126, 72, 14)
@@ -292,6 +297,7 @@ DrawThemePage(gr) {
             FillEllipse(gr, Argb(cOvBlue), x + 94, y + 6, 17, 17)
             DrawCheck(gr, x + 102.5, y + 14.5)
         }
+        DllCall("gdiplus\GdipRestoreGraphics", "ptr", gr, "uint", state)
     }
     Txt(gr, "Accent follows the theme unless you pick your own color in Settings.", Argb(cOvMuted), 144, 332, 372, 18, 10.5)
 }
@@ -866,7 +872,7 @@ Build(fadeIn := false) {
         isOn := running.Has(name)
         rows[name] := {ctl: c, editable: StrLower(SubStr(name, -4)) = ".ahk", bound: binds.Has(name)
             , h: 0, hT: 0, o: isOn ? 1 : 0, oT: isOn ? 1 : 0, txt: "", at: 60 + (idx - 1) * (rowH + 1)
-            , surf: 0, lay: 0, laySig: "", drawnAt: 0}
+            , surf: 0, lay: 0, laySig: "", drawnAt: 0, popAt: 0}
         RenderRow(name)
         hoverMap[c.Hwnd] := {enter: EnterRow.Bind(name), leave: LeaveRow.Bind(name)}
         ctlName[c.Hwnd] := name
@@ -936,6 +942,7 @@ AddBtn(text, x, y, cb, wd := 120, bg0 := "", bg1 := "", txtCol := "", align := "
     c := g.Add("Text", "x" x " y" y " w" wd " h34 +0xD +0x100", text)
     RoundCtl(c, 10)
     c.OnEvent("Click", cb)
+    c.OnEvent("DoubleClick", cb)
     bo := {ctl: c, h: 0, hT: 0, p: 0, pT: 0, c0: bg0, c1: bg1, text: text, tc: txtCol
         , align: align, bold: bold, family: family, w: wd, surf: 0, sig: "", note: false}
     btns.Push(bo)
@@ -943,6 +950,33 @@ AddBtn(text, x, y, cb, wd := 120, bg0 := "", bg1 := "", txtCol := "", align := "
     RenderBtn(bo)
     hoverMap[c.Hwnd] := {enter: BtnHover.Bind(bo, 1), leave: BtnHover.Bind(bo, 0)}
     return c
+}
+
+; scales the next drawing around a point; undo with GdipRestoreGraphics
+ScaleAround(gr, cx, cy, k) {
+    state := 0
+    DllCall("gdiplus\GdipSaveGraphics", "ptr", gr, "uint*", &state)
+    DllCall("gdiplus\GdipTranslateWorldTransform", "ptr", gr, "float", cx, "float", cy, "int", 0)
+    DllCall("gdiplus\GdipScaleWorldTransform", "ptr", gr, "float", k, "float", k, "int", 0)
+    DllCall("gdiplus\GdipTranslateWorldTransform", "ptr", gr, "float", -cx, "float", -cy, "int", 0)
+    return state
+}
+
+; 0 -> 1 -> 0 over a quarter second for whatever was just clicked
+PopAmount(key) {
+    if !motion || key != popKey
+        return 0
+    p := (A_TickCount - popAt) / 260
+    return p >= 1 ? 0 : Sin(3.14159 * p)
+}
+
+; buttons are drawn from bo.text, so the picture has to be repainted when the label changes
+SetBtnText(ctl, text) {
+    if btnMap.Has(ctl.Hwnd) {
+        bo := btnMap[ctl.Hwnd]
+        bo.text := text
+        RenderBtn(bo)
+    }
 }
 
 BtnHover(bo, v, *) {
@@ -962,6 +996,7 @@ RenderBtn(bo) {
     ; corners are pre-filled with the panel tone, so the rounded region never shows black fringes
     DllCall("gdiplus\GdipGraphicsClear", "ptr", gr, "uint", Argb(Lerp(cOvBg, cCard, 0.22)))
     eh := Ease(bo.h), pr := Ease(bo.p)
+    state := ScaleAround(gr, w / 2, h / 2, 1 - 0.07 * pr)
     accent := (bo.c0 = cAccent)
     ; hover lifts the fill towards its highlight colour, pressing pushes it back down
     if accent {
@@ -997,6 +1032,7 @@ RenderBtn(bo) {
         Txt(gr, bo.text, Argb(tcol), 17, dy + 0.5, w - 22, h, 12.5, 0, bo.bold ? 1 : 0, false, bo.family)
     else
         Txt(gr, bo.text, Argb(tcol), 0, dy + 0.5, w, h, 12.5, 1, bo.bold ? 1 : 0, false, bo.family)
+    DllCall("gdiplus\GdipRestoreGraphics", "ptr", gr, "uint", state)
     ShowSurface(bo.ctl.Hwnd, bo.surf)
 }
 SwitchPage(p, *) {
@@ -1095,7 +1131,7 @@ SettingsPage(X, top) {
     g.SetFont("s10 norm c" cOvText)
     AddBtn("Overlay: " (ovEnabled ? "ON" : "OFF"), X + 20, top + 142, ToggleOverlay)
     AddBtn("Popups: " (popups ? "ON" : "OFF"), X + 148, top + 142, TogglePopups)
-    AddBtn("Move / resize", X + 276, top + 142, (*) => (editMode ? ExitEdit() : EnterEdit()))
+    global moveBtn := AddBtn(editMode ? "Done moving" : "Move / resize", X + 276, top + 142, (*) => (editMode ? ExitEdit() : EnterEdit()))
     g.SetFont("s10 norm c" cOvText)
     AddBtn(panicKey = "" ? "Click to set" : KeyDisplay(panicKey), X + 20, top + 232, CapturePanic, 236, cCard, cCardHover)
     AddBtn("Clear", X + 276, top + 232, (*) => (SavePanic(""), Build()))
@@ -1113,6 +1149,7 @@ ApplyAccent(hex) {
 }
 
 SetAccent(hex, *) {
+    global popKey := hex, popAt := A_TickCount
     global accentMode := "custom"
     SafeWrite(accentMode, "Theme", "accentMode")
     ApplyAccent(hex)
@@ -1232,7 +1269,7 @@ MainContext(gObj, ctrl, item, isRight, x, y) {
 ToggleOverlay(ctl, *) {
     global ovEnabled
     ovEnabled := !ovEnabled
-    ctl.Text := "Overlay: " (ovEnabled ? "ON" : "OFF")
+    SetBtnText(ctl, "Overlay: " (ovEnabled ? "ON" : "OFF"))
     SaveSettings()
     UpdateOverlay()
 }
@@ -1240,7 +1277,7 @@ ToggleOverlay(ctl, *) {
 TogglePopups(ctl, *) {
     global popups
     popups := !popups
-    ctl.Text := "Popups: " (popups ? "ON" : "OFF")
+    SetBtnText(ctl, "Popups: " (popups ? "ON" : "OFF"))
     SaveSettings()
 }
 
@@ -1320,7 +1357,8 @@ RenderRow(name) {
     }
     ; rows slide in one after another when the tab opens
     slide := Round((1 - Ease(PageProgress((r.at - 60) * 0.8))) * 420)
-    DllCall("gdiplus\GdipDrawImageRect", "ptr", gr, "ptr", r.lay.bm, "float", slide, "float", 0, "float", pw, "float", ph)
+    squish := r.popAt ? Sin(3.14159 * Min(1, (A_TickCount - r.popAt) / 260)) : 0
+    DllCall("gdiplus\GdipDrawImageRect", "ptr", gr, "ptr", r.lay.bm, "float", slide + 7 * squish, "float", 1.2 * squish, "float", pw - 14 * squish, "float", ph - 2.4 * squish)
     ShowSurface(r.ctl.Hwnd, surf)
 }
 Argb(hex) {
@@ -1401,7 +1439,7 @@ RowClick(name, ctl, *) {
 
 ApplyRow(name) {
     if rows.Has(name)
-        rows[name].oT := running.Has(name) ? 1 : 0
+        rows[name].oT := running.Has(name) ? 1 : 0, rows[name].popAt := motion ? A_TickCount : 0
 }
 
 EnterRow(name, *) {
@@ -1477,6 +1515,11 @@ Tick() {
         }
         ; values step every tick, but the card is only repainted when it can be seen
         settled := (r.h = r.hT && r.o = r.oT)
+        if r.popAt {
+            if now - r.popAt >= 260
+                r.popAt := 0
+            ch := true, settled := true
+        }
         if (ch && (settled || now - r.drawnAt >= 25)) {
             r.drawnAt := now
             RenderRow(name)
@@ -2127,6 +2170,7 @@ EnterEdit() {
     WinSetExStyle("-0x20", "ahk_id " ov.Hwnd)
     SetBorder(ov.Hwnd, cOvBlue)
     UpdateOverlay()
+    try SetBtnText(moveBtn, "Done moving")
 }
 
 ExitEdit() {
@@ -2137,12 +2181,13 @@ ExitEdit() {
     SetBorder(ov.Hwnd, cOvBorder)
     SaveSettings(true)
     UpdateOverlay()
+    try SetBtnText(moveBtn, "Move / resize")
 }
 
 OnLBtnDown(wParam, lParam, msg, hwnd) {
     global resizing, ovScale, ov, ovGrip, ovDone, page, bodyBg, sliderDragging, sliderDragTarget, g, btnMap
     if btnMap.Has(hwnd)
-        btnMap[hwnd].pT := 1
+        btnMap[hwnd].pT := 1, btnMap[hwnd].p := 0.6
     if sliderDragging {    ; a previous drag never saw its mouse-up
         sliderDragging := false
         sliderDragTarget := ""
@@ -2277,6 +2322,7 @@ OnSliderMouseUp(wParam, lParam, msg, hwnd) {
     sliderDragging := false
     sliderDragTarget := ""
     DllCall("ReleaseCapture")
+    DrawMainBackdrop()
     if showPreview
         ShowToast("Popup preview", "This is how popups look", cOvBlue)
     return 0
@@ -2942,7 +2988,7 @@ CapturePanic(ctl, *) {
         return
     busy := true
     global panicBusy := true
-    ctl.Text := "Press a key...  (Esc cancels)"
+    SetBtnText(ctl, "Press a key...  (Esc cancels)")
     for hk in activeHK
         try Hotkey(hk, "Off")
     if panicKey != ""
@@ -3684,6 +3730,7 @@ BackdropSig(h) {
     global page, themeName, themeFx, cOvBlue, noMacros, mainOpacity, ovAlpha, toastTime
         , updateVersion, updStatus, updWhat, logs, soundVol, motion, motionTime, themeHover, panicKey
     sig := page "|" themeName "|" themeFx "|" cOvBlue "|" h "|" dpi "|" (motion ? 1 : 0) "|" (noMacros ? 1 : 0) "|" panicKey
+    sig .= "|" popKey Round(PopAmount(popKey) * 20) "|" sliderDragging sliderDragTarget
     if page = "settings"
         sig .= "|" mainOpacity
     else if page = "options"
@@ -3747,6 +3794,7 @@ DrawBackdropContent(gr, w, h) {
         accentColors := ["1E88D4", "7C5CFC", "17A673", "E0567A", "D9822B"]
         for i, hex in accentColors {
             swatchX := 162 + (i - 1) * 48
+            state := ScaleAround(gr, swatchX, 64, 1 + 0.22 * PopAmount(hex))
             FillEllipse(gr, ScCol(0x50, cOvBg), swatchX - 19, 45, 38, 38)
             FillEllipse(gr, Argb(hex), swatchX - 17, 47, 34, 34)
             FillEllipse(gr, ScCol(0x38, Lerp(hex, "FFFFFF", 0.45)), swatchX - 12, 50, 12, 8)
@@ -3754,6 +3802,7 @@ DrawBackdropContent(gr, w, h) {
                 EllipseStroke(gr, 0xFFFFFFFF, swatchX - 18.5, 45.5, 37, 37, 2)
                 DrawCheck(gr, swatchX, 64)
             }
+            DllCall("gdiplus\GdipRestoreGraphics", "ptr", gr, "uint", state)
         }
         Txt(gr, "Accent color", Argb(cOvText), 144, 14, 300, 24, 12, 0, 1)
         Txt(gr, "In-game overlay", Argb(cOvText), 144, 108, 300, 24, 12, 0, 1)
@@ -3841,7 +3890,10 @@ DrawSlider(gr, x, y, w, frac) {
     RR(gr, ScCol(0xC0, Lerp(cOvBg, cOvBorder, 0.30)), x, y - 2, w, 4, 2)
     if (frac > 0)
         RR(gr, Argb(cOvBlue), x, y - 2, Max(4, px - x), 4, 2)
+    held := sliderDragging && y = Map("main", 370, "popupTime", 156, "overlay", 206, "volume", 172).Get(sliderDragTarget, 0)
+    state := ScaleAround(gr, px, y, held ? 1.35 : 1)
     FillEllipse(gr, 0x30000000, px - 8, y - 7, 16, 16)
     FillEllipse(gr, Argb(cOvBlue), px - 7, y - 7, 14, 14)
     FillEllipse(gr, Argb(Lerp(cOvBlue, "FFFFFF", 0.6)), px - 3, y - 3, 6, 6)
+    DllCall("gdiplus\GdipRestoreGraphics", "ptr", gr, "uint", state)
 }
